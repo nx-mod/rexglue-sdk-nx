@@ -24,6 +24,8 @@
 #elif defined(__ANDROID__)
 #define REX_PLATFORM_ANDROID 1
 #define REX_PLATFORM_LINUX 1
+#elif defined(__SWITCH__)
+#define REX_PLATFORM_SWITCH 1
 #elif defined(__gnu_linux__)
 #define REX_PLATFORM_GNU_LINUX 1
 #define REX_PLATFORM_LINUX 1
@@ -46,6 +48,9 @@
 #endif
 #ifndef REX_PLATFORM_GNU_LINUX
 #define REX_PLATFORM_GNU_LINUX 0
+#endif
+#ifndef REX_PLATFORM_SWITCH
+#define REX_PLATFORM_SWITCH 0
 #endif
 #ifndef REX_PLATFORM_LINUX
 #define REX_PLATFORM_LINUX 0
