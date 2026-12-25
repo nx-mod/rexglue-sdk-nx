@@ -40,7 +40,7 @@ class REX_APU_API AudioSettings final : public SettingOwner {
  public:
   AudioSettings();
 
-  REX_SETTING(std::string, driver, "sdl3",
+  REX_SETTING(std::string, driver, rex::platform::kDefaultDriver,
               "Audio driver, none for silence in an app that does not require audio", kInitOnly);
   REX_SETTING(bool, mute, false, "Mute the audio output");
   REX_SETTING(bool, mute_unfocused, false, "Mute while the window does not have focus");

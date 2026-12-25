@@ -466,6 +466,12 @@ int RunGuarded(Fn&& fn) noexcept {
  * exclude the program name.
  */
 REX_APP_API CLIArgList GetWindowsCommandLine();
+#elif REX_PLATFORM_SWITCH
+/**
+ * Ends the process through the system. Returning from main would load the Homebrew Menu into this
+ * process while threads of the title still own memory of its heap, and it would crash.
+ */
+[[noreturn]] REX_APP_API void ExitToSystem(int code);
 #endif
 
 }  // namespace detail
@@ -491,6 +497,12 @@ REX_APP_API CLIArgList GetWindowsCommandLine();
   int main(int argc, char** argv) {                                                              \
     return ::rex::app::detail::RunGuarded(                                                       \
         [&] { return ::rex::app::detail::RunEntry(fn, ::rex::CLIArgList::Parse(argc, argv)); }); \
+  }
+#elif REX_PLATFORM_SWITCH
+#define REX_DETAIL_ENTRY_POINTS(fn)                                                               \
+  int main(int argc, char** argv) {                                                               \
+    ::rex::app::detail::ExitToSystem(::rex::app::detail::RunGuarded(                              \
+        [&] { return ::rex::app::detail::RunEntry(fn, ::rex::CLIArgList::Parse(argc, argv)); })); \
   }
 #else
 #define REX_DETAIL_ENTRY_POINTS(fn)                                                              \

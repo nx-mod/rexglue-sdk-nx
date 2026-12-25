@@ -356,4 +356,11 @@ inline constexpr char kPathSeparator = '\\';
 inline constexpr char kPathSeparator = '/';
 #endif  // REX_PLATFORM_WIN32
 
+/** The UI, audio and input driver of the platform. */
+#if REX_PLATFORM_SWITCH
+inline constexpr char kDefaultDriver[] = "switch";
+#else
+inline constexpr char kDefaultDriver[] = "sdl3";
+#endif
+
 }  // namespace rex::platform

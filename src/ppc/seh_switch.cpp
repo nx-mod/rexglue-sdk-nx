@@ -58,8 +58,8 @@ extern "C" bool RexSwitchSehHandleFault(ThreadExceptionDump* ctx) {
   }
   constexpr uint32_t kDataAbort = 0b100100;
   const bool data_abort = ((ctx->esr >> 26) & 0b111110) == kDataAbort;
-  state.code = data_abort ? rex::SEHException::kAccessViolation
-                          : rex::SEHException::kIllegalInstruction;
+  state.code =
+      data_abort ? rex::SEHException::kAccessViolation : rex::SEHException::kIllegalInstruction;
   state.info[0] = 0;
   state.info[1] = static_cast<uintptr_t>(ctx->far.x);
   ctx->pc.x = reinterpret_cast<uintptr_t>(&SEHResumeFault);

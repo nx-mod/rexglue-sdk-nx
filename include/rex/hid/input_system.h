@@ -32,7 +32,7 @@ class REX_HID_API InputSettings final : public SettingOwner {
  public:
   InputSettings();
 
-  REX_SETTING(std::string, drivers, "sdl3", "Input drivers in priority order, comma separated",
+  REX_SETTING(std::string, drivers, rex::platform::kDefaultDriver, "Input drivers in priority order, comma separated",
               kInitOnly);
   REX_SETTING(bool, shared_pads, false, "Every pad feeds user 0", kInitOnly);
   REX_SETTING(bool, vibration, true, "Allow vibration");
