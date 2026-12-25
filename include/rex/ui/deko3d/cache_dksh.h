@@ -21,7 +21,9 @@
 
 #include <compare>
 #include <cstdint>
+#include <cstdio>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <utility>
@@ -66,6 +68,14 @@ class CacheDksh {
   };
   // nullptr if it is not there. Valid until the next Anadir or Cargar.
   const std::vector<uint8_t>* Buscar(const Clave& clave) const;
+  // A pack made on the PC from every shader of the game's disc (the same file layout), left on the SD card: only its
+  // index is kept in memory (24 bytes an entry; the whole of Halo 3's is about 100 MB). The file stays open. false,
+  // and `motivo`, if it is not a pack of this compiler and this game stamp.
+  bool AbrirPaquete(const char* ruta, std::string& motivo);
+  size_t EntradasPaquete() const { return indice_.size(); }
+  bool EnPaquete(const Clave& clave) const;
+  // Reads an entry of the pack; false if it is not there or cannot be read. It is not added to the cache.
+  bool LeerPaquete(const Clave& clave, std::vector<uint8_t>& dksh);
   void Anadir(const Clave& clave, std::vector<uint8_t> dksh);
   // An entry the renderer found and uses: stamped with the game's stamp (journaled if that changed it), so the
   // file keeps it. true if it was stamped now.
@@ -77,6 +87,16 @@ class CacheDksh {
   std::map<Clave, std::vector<uint8_t>> entradas_;
   std::vector<Clave> nuevas_;  // added since the last SerializarNuevas
   std::vector<Clave> usos_;    // stamped by MarcarUso since then
+  struct EntradaPaquete {
+    Clave clave;
+    uint32_t bytes = 0;
+    uint32_t desplazamiento = 0;  // from the start of the file
+  };
+  struct CerrarArchivo {
+    void operator()(std::FILE* f) const { std::fclose(f); }
+  };
+  std::vector<EntradaPaquete> indice_;  // sorted by key, as the file is
+  std::unique_ptr<std::FILE, CerrarArchivo> paquete_;
   std::map<Clave, uint32_t> sales_;  // each entry's stamp (FijarSalCache); 0 = made without one
 };
 

@@ -29,6 +29,9 @@ REXCVAR_DEFINE_BOOL(nfsmw_nativo_mipmaps, true, "NFSMW",
                     "Renderizador nativo: sube los niveles de mip que trae el juego (como en la Xbox 360). false: solo "
                     "el nivel base, como antes de la build 136")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(deko_anisotropico_del_juego, true, "deko3d",
+                    "The anisotropic filtering the game asks for in each texture, as on the Xbox 360. false = trilinear")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(nfsmw_nativo_anisotropico, 0, "NFSMW",
                      "Renderizador nativo (25/09, build 179): filtrado anisotropico de las texturas del mundo "
                      "(samplers lineales con mips). 0 = como la Xbox 360 (trilineal, borroso de lado y a lo lejos); "
@@ -387,7 +390,12 @@ uint32_t RenderDk::SamplerDe(const uint32_t* f, bool puntual) {
       c.value_f = 1.0f;
     }
   }
-  static const uint32_t aniso = uint32_t(std::max(0, int32_t(REXCVAR_GET(nfsmw_nativo_anisotropico))));
+  // The fetch constant's own anisotropy (AnisoFilter: 1 to 5 = 1:1 to 16:1), as on the Xbox 360; the setting raises it.
+  static const uint32_t aniso_minimo = uint32_t(std::max(0, int32_t(REXCVAR_GET(nfsmw_nativo_anisotropico))));
+  static const bool aniso_del_juego = REXCVAR_GET(deko_anisotropico_del_juego);
+  const uint32_t campo_aniso = (f[3] >> 25) & 0x7;
+  const uint32_t aniso =
+      std::max(aniso_minimo, aniso_del_juego && campo_aniso >= 2 && campo_aniso <= 5 ? 1u << (campo_aniso - 1) : 0u);
   if (aniso > 1 && s.minFilter == DkFilter_Linear && s.mipFilter == DkMipFilter_Linear &&
       s.lodClampMax > s.lodClampMin) {
     s.maxAnisotropy = float(std::min(aniso, 16u));
@@ -519,6 +527,15 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
       // Resolved textures report their size like any other (without it the shadow PCF taps collapse).
       ancho_out = resuelta->ancho;
       alto_out = resuelta->alto;
+      const uint32_t exponente = (f[3] >> 13) & 0x3F;  // exp_adjust, signed: not applied yet
+      const uint64_t firma = uint64_t(base >> 12) | uint64_t(f[1] & 0x3F) << 20 | uint64_t(signos) << 26 |
+                             uint64_t(exponente) << 34 | uint64_t(swizzle) << 40;
+      if (firmas_lectura_.size() < 300 && firmas_lectura_.insert(firma).second) {
+        REXLOG_INFO("[deko3d] clase de lectura: {:08X} {}x{} formato {} signos {:02X} exponente {} swizzle {:03X}{}, "
+                    "fotograma {}",
+                    base, ancho_out, alto_out, f[1] & 0x3F, signos, int32_t(exponente << 26) >> 26, swizzle,
+                    (base & 0x1FFFFFFF) == ultimo_frontal_ ? " FRONTAL" : "", fotograma_);
+      }
       if (resuelta->profundidad) {
         // A depth copy (k_24_8): depth in R, which the fetch swizzle distributes; read unfiltered.
         puntual = true;
@@ -751,8 +768,11 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
     textura.rango_fin = uint32_t(std::min<uint64_t>(dir_base + extension, kMemoriaFisica));
     if (dir_base + extension <= kMemoriaFisica) {
       // At the maximum interval, from 32 to 39 depending on the texture, so they do not coincide.
+      // A video's planes (Bink: k_8 without mips, one texture each for Y, Cr, Cb and alpha) every frame: after a still
+      // image each found the next change up to 39 frames apart from the others, and Halo 3's splash faded in green and blue.
+      const bool plano_de_video = formato == 2 && !extension_mips && !cubo && ancho >= 128 && alto >= 64;
       auto sin_cambios = [&] {
-        textura.intervalo = std::min<uint32_t>(textura.intervalo * 2, 32);
+        textura.intervalo = plano_de_video ? 1 : std::min<uint32_t>(textura.intervalo * 2, 32);
         textura.siguiente = fotograma_ + textura.intervalo + (textura.intervalo == 32 ? (clave >> 7) & 7 : 0);
         return listo();
       };

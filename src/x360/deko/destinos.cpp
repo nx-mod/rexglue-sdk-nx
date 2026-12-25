@@ -96,6 +96,10 @@ REXCVAR_DEFINE_BOOL(nfsmw_nativo_sombra_minimo, true, "NFSMW",
                     "texturas. Misma imagen. Necesita la biblioteca con tfetch2DSombraMin. Se comprueba sola. false = "
                     "copiar como antes");
 REXCVAR_DECLARE(bool, nfsmw_nativo_pcf_barato);  // nfsmw_dk_dibujos.cpp
+REXCVAR_DEFINE_BOOL(deko_frontal_10_bits, true, "deko3d",
+                    "The 2_10_10_10 front buffer in 10 bits a channel, as on the Xbox 360, instead of 8: a game that draws "
+                    "its last frame into the next one adds up the rounding, a channel at a time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(nfsmw_nativo_frontal_perezoso, true, "NFSMW",
                     "Renderizador nativo (25/09, build 184): el Swap pinta el frontal desde su destino de render en vez "
                     "de copiarlo antes a la textura. Misma imagen; con FXAA se copia como siempre. false = copiar "
@@ -144,10 +148,11 @@ REXCVAR_DEFINE_INT32(nfsmw_dk_geometria_mb, 64, "NFSMW",
     .range(0, 256)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(nfsmw_dk_geometria_muestreo, true, "NFSMW",
-                    "deko3d: los rangos guardados se recomprueban leyendo 1 de cada 8 lineas de 64 bytes (rotando, "
-                    "asi cada linea se lee al menos cada 8 fotogramas) mas la primera y la ultima, en vez de todo. Las "
-                    "20000 primeras comprobaciones hacen tambien la huella completa: con un solo desacuerdo se apaga "
-                    "solo. false = huella completa cada fotograma")
+                    "deko3d: los rangos guardados que llevan 32 comprobaciones iguales se recomprueban leyendo 1 de "
+                    "cada 8 lineas de 64 bytes (rotando, asi cada linea se lee al menos cada 8 fotogramas) mas la "
+                    "primera y la ultima, en vez de todo. Las 2000 primeras muestras y 1 de cada 32 despues hacen "
+                    "tambien la huella completa: el rango que falle va siempre completo, y con mas de 64 se apaga. "
+                    "false = huella completa cada fotograma")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 extern "C" void RexSwitchPerfCount(unsigned id);
@@ -342,9 +347,15 @@ void main() {
   texel = textureLod(origen, (vec2(uvec2(pixel)) + 0.5) * rampa.inverso.xy, 0.0).rgb;
 #endif
 #if RAMPA
-  ivec3 i = ivec3(texel * 255.0 + 0.5);
-  vec3 c = vec3(texelFetch(tabla, ivec2(i.r, 0), 0).r, texelFetch(tabla, ivec2(i.g, 0), 0).g,
-                texelFetch(tabla, ivec2(i.b, 0), 0).b);
+  // Between two entries: a 10-bit frame has values the table's 256 do not; an 8-bit one falls on them.
+  vec3 t = clamp(texel, 0.0, 1.0) * 255.0;
+  ivec3 i = ivec3(t + 0.001);
+  ivec3 j = min(i + 1, ivec3(255));
+  vec3 c = mix(vec3(texelFetch(tabla, ivec2(i.r, 0), 0).r, texelFetch(tabla, ivec2(i.g, 0), 0).g,
+                    texelFetch(tabla, ivec2(i.b, 0), 0).b),
+               vec3(texelFetch(tabla, ivec2(j.r, 0), 0).r, texelFetch(tabla, ivec2(j.g, 0), 0).g,
+                    texelFetch(tabla, ivec2(j.b, 0), 0).b),
+               clamp(t - vec3(i), 0.0, 1.0));
 #else
   vec3 c = texel;
 #endif
@@ -623,6 +634,16 @@ RenderDk::RenderDk(deko::ProveedorDeko3d& proveedor, rex::memory::Memory* memori
   if (!cache_.size()) {
     REXLOG_WARN("[deko3d] sin cache de DKSH: cada shader se compila en la consola la primera vez que se usa");
   }
+  {
+    const uint64_t inicio = deko::AhoraNs();
+    const std::string ruta = (rex::filesystem::GetExecutableFolder() / "shaderpack_dksh.bin").string();
+    if (cache_.AbrirPaquete(ruta.c_str(), motivo)) {
+      REXLOG_INFO("[deko3d] paquete de shaders: {} entradas, indice leido en {:.0f} ms", cache_.EntradasPaquete(),
+                  double(deko::AhoraNs() - inicio) / 1e6);
+    } else {
+      REXLOG_INFO("[deko3d] sin paquete de shaders ({}): {}", ruta, motivo);
+    }
+  }
   cache_guardada_ns_ = deko::AhoraNs();
 
   const deko::Compilador::Resultado vacio = compilador_.Compilar(false, "#version 460\nvoid main() {}\n");
@@ -779,6 +800,20 @@ void RenderDk::LeerMarcasGpu(uint32_t ranura) {
     const double hueco = double(inicio - marca_fin_previa_) * deko::kNsPorUnidadGpu;
     if (hueco < 100e6) {
       gpu_categorias_ns_[kGpuHuecoEntreTrabajos] += uint64_t(hueco);
+      // The copy to the screen inside it: the wait before (the screen's image), the copy, and what came after.
+      if (const uint8_t* p = nucleo_.equipo()->marcas_presentacion.load()) {
+        for (uint32_t i = 0; i < deko::Dispositivo::kMarcasPresentacion; ++i, p += 32) {
+          uint64_t a = 0, b = 0;
+          std::memcpy(&a, p + 8, sizeof(a));
+          std::memcpy(&b, p + 24, sizeof(b));
+          if (a >= marca_fin_previa_ && b >= a && b <= inicio) {
+            hueco_ns_[0] += uint64_t(double(a - marca_fin_previa_) * deko::kNsPorUnidadGpu);
+            hueco_ns_[1] += uint64_t(double(b - a) * deko::kNsPorUnidadGpu);
+            hueco_ns_[2] += uint64_t(double(inicio - b) * deko::kNsPorUnidadGpu);
+            break;
+          }
+        }
+      }
     }
   }
   marca_fin_previa_ = previa;
@@ -1582,8 +1617,11 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
     return nullptr;
   }
   static const bool con_flotantes = REXCVAR_GET(deko_destinos_flotantes);
+  static const bool frontal_10_bits = REXCVAR_GET(deko_frontal_10_bits);
+  const bool diez_bits = frontal_10_bits && base == ultimo_frontal_ && (formato == 7 || formato == 54);
   const DkImageFormat formato_host = profundidad                                ? DkImageFormat_Z24S8
                                      : con_flotantes && CopiaFlotante(formato) ? DkImageFormat_RGBA16_Float
+                                     : diez_bits                               ? DkImageFormat_RGB10A2_Unorm
                                                                                 : DkImageFormat_RGBA8_Unorm;
   if (auto it = resueltas_.find(base); it != resueltas_.end()) {
     Resuelta& r = it->second;
@@ -1601,7 +1639,8 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
       frontal_.pendiente = false;  // its texture moves: nothing to copy into
     }
     const bool era_profundidad = r.imagen.formato == DkImageFormat_Z24S8;
-    const uint64_t aparte = ClaveOtra(base, r.imagen.ancho, r.imagen.alto, era_profundidad);
+    const uint64_t aparte = ClaveOtra(base, r.imagen.ancho, r.imagen.alto, era_profundidad,
+                                      r.imagen.formato == DkImageFormat_RGBA16_Float);
     if (auto viejo = resueltas_otras_.find(aparte); viejo != resueltas_otras_.end()) {
       DestruirImagen(viejo->second.imagen);  // its memory is only reused after the fence of this slot
       resueltas_otras_.erase(viejo);
@@ -1609,7 +1648,8 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
     resueltas_otras_.emplace(aparte, std::move(r));
     resueltas_.erase(it);
     SombraMinimoResueltaEscrita(base);
-    if (auto vuelta = resueltas_otras_.find(ClaveOtra(base, ancho, alto, profundidad));
+    if (auto vuelta = resueltas_otras_.find(
+            ClaveOtra(base, ancho, alto, profundidad, formato_host == DkImageFormat_RGBA16_Float));
         vuelta != resueltas_otras_.end() && vuelta->second.imagen.formato == formato_host) {
       Resuelta& de_vuelta = resueltas_.emplace(base, std::move(vuelta->second)).first->second;
       resueltas_otras_.erase(vuelta);
@@ -1794,6 +1834,16 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
         (control >> 9) & 1, reg.rb_color_clear));
     if (volcado_dibujos_.size() > 2500) {
       volcado_dibujos_.pop_front();
+    }
+  }
+  if ((comando & 0x3) != 3) {
+    const uint32_t destino_info = reg.rb_copy_dest_info;
+    const uint64_t firma = uint64_t(formato_color) | uint64_t((destino_info >> 7) & 0x3F) << 4 |
+                           uint64_t((destino_info >> 16) & 0x3F) << 10 | uint64_t(reg.rb_copy_dest_base >> 12) << 16;
+    if (firmas_copia_.size() < 200 && firmas_copia_.insert(firma).second) {
+      REXLOG_INFO("[deko3d] clase de copia: {:03X} formato {} pitch {} -> {:08X} formato {} pitch {} sesgo {} intercambio {}, fotograma {}",
+                  info_color & 0xFFF, formato_color, pitch, reg.rb_copy_dest_base, (destino_info >> 7) & 0x3F,
+                  reg.rb_copy_dest_pitch & 0x3FFF, int32_t(destino_info << 10) >> 26, (destino_info >> 24) & 0x1, fotograma_);
     }
   }
   if (!DestinoComoRgba8(formato_color)) {
@@ -2507,6 +2557,9 @@ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, i
   // these were read back, the CPU read nothing (black scene) or, with 8-bit targets, an 8-bit layout where it
   // expected 8 bytes of half floats (a white scene).
   const bool flotante = imagen.formato == DkImageFormat_RGBA16_Float;
+  if (((reg.rb_copy_dest_info >> 7) & 0x3F) == 31) {
+    return;  // 16_16_FLOAT is 4 bytes a texel for the game and 8 here
+  }
   if (maximo <= 0 || uint64_t(ancho) * alto > uint64_t(maximo) ||
       (imagen.formato != DkImageFormat_RGBA8_Unorm && !flotante)) {
     return;
@@ -3589,6 +3642,14 @@ void RenderDk::InformePeriodico() {
       double(nucleo_.NsEsperandoValla() - informe_espera_ns_) / 1e6 / fotogramas,
       double(borrados_saltados_ - informe_saltados_) / fotogramas,
       double(dibujos_z_temprana_ - informe_z_temprana_) / fotogramas);
+  X360_INFORME("[deko3d] por fotograma, GPU parada: antes de la copia a la pantalla {:.2f} ms, la copia {:.2f}, "
+               "despues {:.2f}",
+               double(hueco_ns_[0]) / 1e6 / fotogramas, double(hueco_ns_[1]) / 1e6 / fotogramas,
+               double(hueco_ns_[2]) / 1e6 / fotogramas);
+  hueco_ns_ = {};
+  X360_INFORME("[deko3d] por fotograma: {:.0f} dibujos sin texturas con signo, {:.0f} con alguna",
+               double(dibujos_sin_signo_) / fotogramas, double(dibujos_con_signo_) / fotogramas);
+  dibujos_sin_signo_ = dibujos_con_signo_ = 0;
   const auto ms_borrado = [&](uint32_t k) {
     return double(gpu_sub_borrados_ns_[k] - informe_sub_borrados_[k]) / 1e6 / fotogramas;
   };

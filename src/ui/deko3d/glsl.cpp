@@ -306,10 +306,10 @@ GlslDeko SpirvAGlsl(std::span<const uint32_t> espirv, uint32_t especializacion, 
 
 uint32_t MascaraTraductor(bool vertices) {
   constexpr uint32_t kInvTamano = 1u << 9, kAlfa = (1u << 1) | (7u << 16);  // shader_common.glsl's SPEC_CONSTANT_*
-  return vertices ? kInvTamano : kInvTamano | kAlfa;
+  return vertices ? kInvTamano | kSpecParche : kInvTamano | kAlfa | kSpecSinSignos;
 }
 
-GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especializacion) {
+GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especializacion, uint64_t firmadas) {
   GlslDeko r;
   r.vertices = vertices;
   // Each `layout(` declaration: its qualifiers, then what follows up to the end of the line.
@@ -382,6 +382,40 @@ GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especia
   r.glsl.reserve(texto.size() + 64);
   r.glsl = cabecera;
   r.glsl += texto;
+  if (!vertices && (especializacion & kSpecSinSignos)) {
+    // Here and not in the prelude: its hash stamps every cached shader (FijarSalCache).
+    constexpr std::string_view kFuncion = "vec4 xeno_signos(vec4 v, int s) {";
+    if (const size_t f = r.glsl.find(kFuncion); f != std::string::npos) {
+      // The slot is a constant in every call: the front end drops the rest of the function for the others.
+      const uint32_t con_signo = uint32_t(firmadas), escaladas = uint32_t(firmadas >> 32);
+      r.glsl.insert(f + kFuncion.size(), con_signo ? " if (((" + std::to_string(con_signo) +
+                                                         "u >> uint(s & 31)) & 1u) == 0u) return v;"
+                                                   : std::string(" return v;"));
+      const size_t fin = escaladas ? r.glsl.find("\n}\n", f) : std::string::npos;
+      if (fin != std::string::npos) {
+        // The scale goes after the signs: a function around the prelude's own.
+        r.glsl.insert(fin + 3, "vec4 xeno_signos(vec4 v, int s) {\n  v = xeno_signos_0(v, s);\n  if (((" +
+                                   std::to_string(escaladas) +
+                                   "u >> uint(s & 31)) & 1u) != 0u) v *= exp2(float(int(NFSMW_COMPARTIDA_UINT(512 + "
+                                   "(s & 31) * 4) << 16) >> 26));\n  return v;\n}\n");
+        r.glsl.replace(f, std::string_view("vec4 xeno_signos").size(), "vec4 xeno_signos_0");
+      }
+    }
+  }
+  if (vertices && (especializacion & kSpecParche)) {
+    constexpr std::string_view kR0 = "r0 = float4(float(XENO_INDICE_VERTICE), 0.0, 0.0, 0.0);", kR1 = "r1 = float4(0.0);";
+    const size_t r0 = r.glsl.find(kR0);
+    const size_t r1 = r0 == std::string::npos ? r0 : r.glsl.find(kR1, r0);
+    if (r1 == std::string::npos) {
+      r.error = "vertex shader de parches sin r0 y r1";
+      r.glsl.clear();
+      return r;
+    }
+    r.glsl.replace(r1, kR1.size(), "r1 = float4(float((gl_VertexID >> 16) + int(NFSMW_COMPARTIDA_UINT(488))), 0.0, 0.0, 0.0);");
+    r.glsl.replace(r0, kR0.size(),
+                   "r0 = float4(float(240 - ((gl_VertexID >> 8) & 255) - (gl_VertexID & 255)), float(gl_VertexID & 255), "
+                   "float((gl_VertexID >> 8) & 255), 0.0) / 240.0;");
+  }
   BuscarComponentesDinamicos(r.glsl, r.avisos);
   return r;
 }

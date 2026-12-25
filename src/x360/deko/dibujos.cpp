@@ -24,6 +24,7 @@
 #include <xxhash.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -80,6 +81,15 @@ REXCVAR_DEFINE_BOOL(nfsmw_nativo_sin_desenfoque, true, "NFSMW",
                     "Quitar el desenfoque radial de la composicion final. Son 7 de los 12 muestreos del "
                     "unico cuadrilatero a pantalla completa del posproceso (1,5-2,0 ms reales). Se pierde "
                     "el difuminado de los bordes al acelerar y con el NOS: la imagen queda mas nitida");
+REXCVAR_DEFINE_BOOL(deko_parches, true, "deko3d", "Triangle patches with adaptive tessellation (Halo 3's water). false = not drawn")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(deko_exponente_texturas, true, "deko3d",
+                    "The power of two by which a texture's fetch constant scales what is read (exp_adjust), as on the "
+                    "Xbox 360. Needs deko_sin_codigo_de_signos")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(deko_sin_codigo_de_signos, true, "deko3d",
+                    "Pixel shaders with the signed-texture code only for the draw's textures that have signs: the same "
+                    "image, about half the code in the dearest shaders. false = the general version always");
 REXCVAR_DEFINE_BOOL(nfsmw_nativo_z_temprana, true, "NFSMW",
                     "Renderizador nativo (20/09): en los dibujos que prueban la profundidad pero NO la "
                     "escriben (humo, particulas, cristales, calcomanias), declarar EarlyFragmentTests en el "
@@ -148,13 +158,16 @@ constexpr uint32_t kVarianteResplandorSuave = 4;
 constexpr uint32_t kPalabraInvTamano = 90;
 // Words 128-159 (bytes 512-639): per texture slot, the sign mode of each output channel (bits 0-7, two bits each, after
 // the fetch constant's swizzle: 1 signed, 2 biased; 0 and gamma read as they are) and the width of the components the
-// signed mode reinterprets (bits 8-9: 1 = 8-bit, 2 = 16-bit, 0 = none). The prelude's tfetch applies them.
+// signed mode reinterprets (bits 8-9: 1 = 8-bit, 2 = 16-bit, 0 = none). The prelude's tfetch applies them. Bits 10-15:
+// the fetch constant's exp_adjust, applied by the code GlslDeTraductor adds for the slots that have one.
 constexpr uint32_t kPalabraSignos = 128;
 
 // A texture slot's sign word (kPalabraSignos) from its fetch constant.
 uint32_t PalabraSignos(const uint32_t* fetch) {
   const uint32_t signos = (fetch[0] >> 2) & 0xFF;  // X, Y, Z, W: 0 unsigned, 1 signed, 2 biased, 3 gamma
   const uint32_t swizzle = (fetch[3] >> 1) & 0xFFF;  // three bits per output channel: 0-3 a component, else 0 or 1
+  static const bool con_exponente = REXCVAR_GET(deko_exponente_texturas);
+  const uint32_t exponente = con_exponente ? ((fetch[3] >> 13) & 0x3F) << 10 : 0;
   uint32_t modos = 0;
   for (uint32_t c = 0; c < 4; ++c) {
     const uint32_t fuente = (swizzle >> (c * 3)) & 0x7;
@@ -166,16 +179,69 @@ uint32_t PalabraSignos(const uint32_t* fetch) {
     }
   }
   if (!modos) {
-    return 0;
+    return exponente;
   }
   const uint32_t formato = fetch[1] & 0x3F;
   const uint32_t ancho = (formato >= 27 && formato <= 32) || (formato >= 36 && formato <= 38) || formato == 57
                              ? 0u                                    // floats: nothing to reinterpret
                              : (formato >= 24 && formato <= 26) ? 2u  // 16-bit components
                                                                 : 1u; // 8-bit and block formats
-  return modos | (ancho << 8);
+  return modos | (ancho << 8) | exponente;
 }
 constexpr uint32_t kMaxVerticesPorDibujo = uint32_t(1) << 20;
+
+// Adaptive triangle patches as an indexed triangle list. Each patch has three factors, one an edge, in the place of its
+// indices (Xenia's adaptive_triangle.hs: factor 1 is the edge u = 0, 2 the edge v = 0, 0 the edge w = 0). The patch is a
+// regular grid at its largest factor; the points on an edge move to that edge's own division, so two patches that share
+// an edge put the same points on it. An index is patch << 16 | u << 8 | v, in 240ths (kSpecParche).
+void IndicesDeParches(const uint8_t* datos, uint32_t parches, xenos::Endian orden, float minimo, float maximo,
+                      std::vector<uint32_t>& salida) {
+  salida.clear();
+  std::array<uint32_t, 17 * 18 / 2> puntos;
+  for (uint32_t parche = 0; parche < parches; ++parche) {
+    int32_t division[3];
+    int32_t n = 1;
+    for (uint32_t i = 0; i < 3; ++i) {
+      uint32_t palabra;
+      std::memcpy(&palabra, datos + (parche * 3 + i) * 4, 4);
+      const float factor = std::bit_cast<float>(xenos::GpuSwap(palabra, orden));
+      // One more than the register's level, as Xenia; a NaN takes the minimum.
+      const float nivel = (factor > minimo ? std::min(factor, maximo) : minimo) + 1.0f;
+      division[i] = std::clamp(int32_t(nivel + 0.5f), 1, 16);
+      n = std::max(n, division[i]);
+    }
+    const auto en_borde = [n](int32_t k, int32_t partes) {  // k of n along an edge, to the nearest of its parts, in 240ths
+      const int32_t parte = (2 * k * partes + n) / (2 * n);
+      return (480 * parte + partes) / (2 * partes);
+    };
+    uint32_t total = 0;
+    for (int32_t i = 0; i <= n; ++i) {
+      for (int32_t j = 0; j <= i; ++j) {  // u = i - j, v = j, w = n - i
+        int32_t u = (i - j) * 240 / n, v = j * 240 / n;
+        if (i == j) {  // u = 0
+          u = 0;
+          v = en_borde(j, division[1]);
+        } else if (j == 0) {  // v = 0
+          u = en_borde(i, division[2]);
+          v = 0;
+        } else if (i == n) {  // w = 0
+          v = en_borde(j, division[0]);
+          u = 240 - v;
+        }
+        puntos[total++] = (parche << 16) | (uint32_t(u) << 8) | uint32_t(v);
+      }
+    }
+    const auto punto = [&puntos](int32_t i, int32_t j) { return puntos[uint32_t(i * (i + 1) / 2 + j)]; };
+    for (int32_t i = 0; i < n; ++i) {
+      for (int32_t j = 0; j <= i; ++j) {
+        salida.insert(salida.end(), {punto(i, j), punto(i + 1, j), punto(i + 1, j + 1)});
+        if (j < i) {
+          salida.insert(salida.end(), {punto(i, j), punto(i + 1, j + 1), punto(i, j + 1)});
+        }
+      }
+    }
+  }
+}
 constexpr uint32_t kUboBytesVs = 256 * 16;
 constexpr uint32_t kUboBytesPs = 256 * 16;  // NFS reads 224, Halo 3 all 256
 constexpr uint32_t kUboBytesCompartidas = 32 * 16;
@@ -631,6 +697,112 @@ bool RenderDk::CalcularEntrada(const PeticionDibujo& p, EntradaVerticesDk& entra
   return true;
 }
 
+// ---- Records of flat draws, for the log: each draw that samples the front buffer (the first 48: a game that draws its
+// last frame into the next one), and one of each pixel shader that draws a textured quad without depth.
+
+void RenderDk::AnotarPlano(const PeticionDibujo& p, const uint32_t* r, const EntradaShader& ps, uint32_t tipo,
+                           uint32_t elementos, uint32_t vmin, const uint64_t claves[5], const float viewport[6],
+                           const float ndc[4]) {
+  // Halo 3's HUD pieces (one vertex shader bends them all to the visor): every draw of one frame in 200, 5 times.
+  constexpr uint64_t kVsVisor = 0x5BEDC0482F05959Eull;
+  bool visor = false;
+  if (InfoDe(*p.vs).huella == kVsVisor && visor_fotogramas_ <= 5) {
+    if (fotograma_ >= visor_siguiente_) {
+      visor_actual_ = fotograma_;
+      visor_siguiente_ = fotograma_ + 200;
+      ++visor_fotogramas_;
+    }
+    visor = visor_actual_ == fotograma_ && visor_fotogramas_ <= 5;
+  }
+  if (!visor && planos_frontal_ >= 48 && firmas_plano_.size() >= 80) {
+    return;
+  }
+  bool frontal = false;
+  const uint32_t* textura = nullptr;
+  for (const SamplerShader& sampler : ps.samplers) {
+    if (sampler.registro >= 32) {
+      continue;
+    }
+    const uint32_t* f = r + kRegFetch + uint32_t(sampler.registro) * 6;
+    const bool es_frontal = ultimo_frontal_ && (((f[1] >> 12) << 12) & 0x1FFFFFFF) == ultimo_frontal_;
+    if (!textura || es_frontal) {
+      textura = f;
+    }
+    frontal |= es_frontal;
+  }
+  if (!textura) {
+    return;
+  }
+  if (visor) {
+    frontal = false;
+  } else if (frontal) {
+    if (planos_frontal_ >= 48) {
+      return;
+    }
+    ++planos_frontal_;
+  } else if (elementos > 6 || claves[4] || firmas_plano_.size() >= 80 ||
+             !firmas_plano_.insert(InfoDe(ps).huella).second) {
+    return;
+  }
+  std::string texto;
+  const InfoShader& info = InfoDe(*p.vs);
+  for (uint32_t b = 0; b < 16; ++b) {
+    if (!((info.buffers >> b) & 0x1) || !info.zancada_vf[b]) {
+      continue;
+    }
+    const uint32_t d0 = r[kRegFetch + info.slots_vf[b] * 2], d1 = r[kRegFetch + info.slots_vf[b] * 2 + 1];
+    const uint32_t zancada = info.zancada_vf[b];
+    for (uint32_t v = 0; v < std::min(elementos, visor ? 8u : 4u); ++v) {
+      const uint64_t direccion = uint64_t(d0 & 0x1FFFFFFC) + uint64_t(vmin + v) * zancada * 4;
+      if ((d0 & 0x3) != uint32_t(xenos::FetchConstantType::kVertex) || direccion + zancada * 4 > kMemoriaFisica) {
+        break;
+      }
+      texto += fmt::format(" | b{} v{}:", b, v);
+      for (uint32_t d = 0; d < std::min(zancada, 8u); ++d) {
+        uint32_t palabra;
+        std::memcpy(&palabra, memoria_->TranslatePhysical(uint32_t(direccion) + d * 4), 4);
+        texto += fmt::format(" {:.5g}", Flotante(xenos::GpuSwap(palabra, static_cast<xenos::Endian>(d1 & 0x3))));
+      }
+    }
+  }
+  texto += " | c";
+  for (uint32_t i = 0; i < 4; ++i) {
+    const uint32_t* c = r + gr::XE_GPU_REG_SHADER_CONSTANT_256_X + i * 4;
+    texto += fmt::format(" ({:.4g} {:.4g} {:.4g} {:.4g})", Flotante(c[0]), Flotante(c[1]), Flotante(c[2]), Flotante(c[3]));
+  }
+  // The vertex shader's constants that are not 0, and once its text and the pixel shader's, to follow the corners.
+  if (!frontal || planos_frontal_ <= 4) {
+    texto += " | vs";
+    for (uint32_t i = visor ? 19 : 0; i < (visor ? 33u : 256u); ++i) {
+      const uint32_t* c = r + kRegConstantesVs + i * 4;
+      if (c[0] | c[1] | c[2] | c[3]) {
+        texto += fmt::format(" {}({:.5g} {:.5g} {:.5g} {:.5g})", i, Flotante(c[0]), Flotante(c[1]), Flotante(c[2]),
+                             Flotante(c[3]));
+      }
+    }
+    for (const EntradaShader* e : {p.vs, &ps}) {
+      if (!e->glsl.empty() && firmas_plano_texto_.insert(InfoDe(*e).huella).second) {
+        const std::string ruta =
+            fmt::format("{}plano_{}_{:016X}.glsl", RexSwitchLogDir(), e->vertices ? "vs" : "ps", InfoDe(*e).huella);
+        if (FILE* f = std::fopen(ruta.c_str(), "wb")) {
+          const size_t cuerpo = std::min(e->glsl.find("void main"), e->glsl.size());
+          std::fwrite(e->glsl.data() + cuerpo, 1, e->glsl.size() - cuerpo, f);
+          std::fclose(f);
+        }
+      }
+    }
+  }
+  REXLOG_INFO("[deko3d] plano{}: fotograma {} VS {:016X} PS {:016X} tipo {} x{} | centro {} modo {:08X} VTE {:03X} escala {} "
+              "vista {:.6g} {:.6g} {:.6g} {:.6g} ndc {:.5g} {:.5g} {:.5g} {:.5g} | color {:08X} mascara {:X} mezcla {:08X} "
+              "control {:08X} | textura {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}{}",
+              visor ? " VISOR" : frontal ? " FRONTAL" : "", fotograma_, info.huella, InfoDe(ps).huella, tipo, elementos,
+              r[gr::XE_GPU_REG_PA_SU_VTX_CNTL] & 0x7, r[gr::XE_GPU_REG_PA_SU_SC_MODE_CNTL],
+              r[gr::XE_GPU_REG_PA_CL_VTE_CNTL] & 0xFFF, pase_escala_, viewport[0], viewport[1], viewport[2], viewport[3],
+              ndc[0], ndc[1], ndc[2], ndc[3], r[gr::XE_GPU_REG_RB_COLOR_INFO], r[gr::XE_GPU_REG_RB_COLOR_MASK] & 0xF,
+              r[gr::XE_GPU_REG_RB_BLENDCONTROL0], r[gr::XE_GPU_REG_RB_COLORCONTROL], textura[0], textura[1], textura[2],
+              textura[3], textura[4], textura[5], texto);
+}
+
 // ---- Framing (the Vulkan backend's CalcularEncuadre; deko3d receives the same numbers: its clip-space y points
 // up like Direct3D's, and the library is compiled without -fvk-invert-y). viewport = {x, y, width, height, near,
 // far}; the height may come out negative (a flipped target): the recording turns that into a viewport swizzle.
@@ -1075,7 +1247,7 @@ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
 }
 
 const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especializacion, uint32_t salidas,
-                                   uint32_t variante_ps) {
+                                   uint32_t variante_ps, uint64_t firmadas) {
   InfoShader& info = InfoDe(entrada);
   // The SPIR-V: the library's, or the bright pass replaced by a glow variant (same inputs and constants, so the
   // library shader's mask applies).
@@ -1090,25 +1262,29 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
     }
   }
   const uint32_t espec = especializacion & info.mascara;
+  if (!(espec & deko::kSpecSinSignos)) {
+    firmadas = 0;
+  }
   // The translator's GLSL keeps every vertex shader output (GlslDeTraductor): one variant.
   const bool de_texto = !entrada.glsl.empty();
   const uint32_t variante = entrada.vertices ? (de_texto ? kTodasLasSalidas : salidas) : variante_ps;
   static const bool magenta = REXCVAR_GET(deko_diagnostico_magenta);
   auto a_glsl = [&](std::span<const uint32_t> spv, uint32_t v) {
     deko::GlslDeko g =
-        de_texto ? deko::GlslDeTraductor(entrada.glsl, entrada.vertices, espec) : deko::SpirvAGlsl(spv, espec, v);
+        de_texto ? deko::GlslDeTraductor(entrada.glsl, entrada.vertices, espec, firmadas) : deko::SpirvAGlsl(spv, espec, v);
     if (magenta && !entrada.vertices) {
       PintarMagenta(g.glsl);
     }
     return g;
   };
-  const ClaveCargado clave{&entrada, espec, variante};
+  const ClaveCargado clave{&entrada, espec, variante, firmadas};
   if (const auto it = cargados_.find(clave); it != cargados_.end()) {
     return it->second.get();
   }
   // The magenta diagnostic compiles other code: another key, so the cache never mixes the two.
-  const deko::CacheDksh::Clave clave_cache{magenta && !entrada.vertices ? info.huella ^ 0xD1A6D1A6D1A6D1A6ull : info.huella,
-                                           espec, variante};
+  const uint64_t huella = magenta && !entrada.vertices ? info.huella ^ 0xD1A6D1A6D1A6D1A6ull : info.huella;
+  // The slots with sign code are other code too (0, none, changes nothing).
+  const deko::CacheDksh::Clave clave_cache{huella ^ (firmadas * 0x9E3779B97F4A7C15ull), espec, variante};
   char nombre[64];
   std::snprintf(nombre, sizeof(nombre), "%s n%u %08X %08X", entrada.vertices ? "VS" : "PS", entrada.numero, espec,
                 variante);
@@ -1142,6 +1318,10 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
     ++aciertos_cache_;
     cache_sucia_ |= cache_.MarcarUso(clave_cache);  // kept by the file's next writing (FijarSalCache)
     return cargar(*dksh);
+  }
+  if (std::vector<uint8_t> dksh; cache_.LeerPaquete(clave_cache, dksh)) {
+    ++aciertos_cache_;
+    return cargar(dksh);
   }
   static const bool en_fondo = REXCVAR_GET(nfsmw_dk_compilar_en_fondo);
   if (entrada.vertices && variante != kTodasLasSalidas && en_fondo &&
@@ -1190,7 +1370,30 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
         });
       }
     }
-    return ShaderDe(entrada, especializacion, salidas, 0);
+    return ShaderDe(entrada, especializacion, salidas, 0, firmadas);
+  }
+  if (espec & deko::kSpecSinSignos && en_fondo) {
+    // The version without the sign code draws as the general one while it compiles on the worker: the same image.
+    const uint32_t general = espec & ~deko::kSpecSinSignos;
+    const deko::CacheDksh::Clave clave_general{huella, general, variante};
+    if (cargados_.contains({&entrada, general, variante}) || cache_.Buscar(clave_general) ||
+        cache_.EnPaquete(clave_general)) {
+      if (en_fondo_.emplace(XXH3_64bits(&clave_cache, sizeof(clave_cache)), true).second) {
+        std::weak_ptr<Bandeja> bandeja = bandeja_;
+        compilador_.Encolar(false, a_glsl(espirv, kTodasLasSalidas).glsl,
+                            [bandeja, clave_cache](deko::Compilador::Resultado r) {
+                              if (const auto b = bandeja.lock()) {
+                                std::lock_guard<std::mutex> cerrojo(b->candado);
+                                if (r.ok) {
+                                  b->hechas.emplace_back(clave_cache, std::move(r.dksh));
+                                } else {
+                                  ++b->fallidas;
+                                }
+                              }
+                            });
+      }
+      return ShaderDe(entrada, especializacion & ~deko::kSpecSinSignos, salidas, variante_ps);
+    }
   }
   static const bool solo_en_fondo = REXCVAR_GET(deko_compilar_solo_en_fondo);
   if ((de_texto || solo_en_fondo) && en_fondo) {
@@ -1323,6 +1526,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   DkPrimitive primitiva;
   bool admite_reinicio = false;
   bool rectangulos = false;  // drawn as triangles that gs_rectangulos_ completes
+  bool parche = false;       // triangle patches, drawn as the triangles of IndicesDeParches
   switch (tipo) {
     case 1:
       primitiva = DkPrimitive_Points;
@@ -1356,7 +1560,29 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       primitiva = DkPrimitive_Quads;  // native (the Vulkan backend makes triangle lists of them)
       break;
     default:
-      return Rechazar(400 + tipo, "tipo de primitiva todavia no soportado");
+      if (tipo >= 16 && tipo <= 18) {  // patches: what each kind asks for, once
+        const uint64_t huella_vs = InfoDe(*p.vs).huella;
+        const uint32_t estado[] = {iniciador & 0xFFFF, r[gr::XE_GPU_REG_VGT_HOS_CNTL],
+                                   r[gr::XE_GPU_REG_VGT_HOS_MAX_TESS_LEVEL], r[gr::XE_GPU_REG_VGT_HOS_MIN_TESS_LEVEL]};
+        if (firmas_parche_.size() < 40 &&
+            firmas_parche_.insert(XXH3_64bits_withSeed(estado, sizeof(estado), huella_vs)).second) {
+          REXLOG_INFO("[deko3d] clase de parche: tipo {} VS {:016X} PS {:016X} indices {} fuente {} 32 bits {} | HOS {:08X} "
+                      "nivel {} a {} | superficie {:08X} color {:08X} Z {:08X}",
+                      tipo, huella_vs, ps ? InfoDe(*ps).huella : 0, cuenta, fuente, indices32, estado[1],
+                      std::bit_cast<float>(estado[3]), std::bit_cast<float>(estado[2]),
+                      r[gr::XE_GPU_REG_RB_SURFACE_INFO], r[gr::XE_GPU_REG_RB_COLOR_INFO],
+                      r[gr::XE_GPU_REG_RB_DEPTHCONTROL]);
+        }
+      }
+      static const bool con_parches = REXCVAR_GET(deko_parches);
+      if (!con_parches || tipo != uint32_t(xenos::PrimitiveType::kTrianglePatch) || !indices32 || cuenta < 3 ||
+          fuente != uint32_t(xenos::SourceSelect::kDMA) ||
+          (r[gr::XE_GPU_REG_VGT_HOS_CNTL] & 0x3) != uint32_t(xenos::TessellationMode::kAdaptive)) {
+        return Rechazar(400 + tipo, "tipo de primitiva todavia no soportado");
+      }
+      primitiva = DkPrimitive_Triangles;
+      parche = true;
+      break;
   }
   if (fuente == uint32_t(xenos::SourceSelect::kImmediate)) {
     return Rechazar(2, "indices inmediatos");
@@ -1514,6 +1740,13 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       return Rechazar(7, "indices fuera de su bufer");
     }
     const uint8_t* datos = memoria_->TranslatePhysical(base & 0x1FFFFFFF);
+    if (parche) {
+      if (!entrada->enlaces.empty()) {
+        return Rechazar(417, "parches con vertices por atributo");
+      }
+      IndicesDeParches(datos, cuenta / 3, orden, Flotante(r[gr::XE_GPU_REG_VGT_HOS_MIN_TESS_LEVEL]),
+                       Flotante(r[gr::XE_GPU_REG_VGT_HOS_MAX_TESS_LEVEL]), indices_parche_);
+    }
     indices_datos = datos;
     indices_orden = orden;
     indice_reinicio = r[gr::XE_GPU_REG_VGT_MULTI_PRIM_IB_RESET_INDX] & 0xFFFFFF;
@@ -1521,7 +1754,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     indices_de_16 = !indices32 && !reinicio && !desplazamiento &&
                     (orden == xenos::Endian::k8in16 || orden == xenos::Endian::kNone);
     const bool girar = orden == xenos::Endian::k8in16;
-    if (geometria_.activo()) {
+    if (geometria_.activo() && !parche) {
       // Everything the conversion depends on (bit 63: indices; the vertex modes are the byte order alone).
       const uint64_t modo = (uint64_t(1) << 63) | uint64_t(indices32) | (uint64_t(orden) << 1) |
                             (uint64_t(reinicio) << 3) | (uint64_t(desplazamiento) << 4) |
@@ -1537,7 +1770,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
             }
           });
     }
-    if (indices_almacen.gpu) {
+    if (parche) {
+      vmin = vmax = 0;  // the index names a patch and a point, not a vertex
+    } else if (indices_almacen.gpu) {
       vmin = indices_almacen.vmin;
       vmax = indices_almacen.vmax;
     } else if (indices_de_16) {
@@ -1550,7 +1785,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       return true;  // resets only
     }
     con_indices = true;
-    n_indices = cuenta;
+    n_indices = parche ? uint32_t(indices_parche_.size()) : cuenta;
   } else {
     vmin = desplazamiento;
     vmax = desplazamiento + cuenta - 1;
@@ -1816,7 +2051,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       // uploaded (the whole buffer every draw was 120 MB a frame in Halo 3's menu). From a 256-byte boundary, so the
       // binding that starts that much earlier keeps the shader's absolute indices.
       uint32_t inicio = 0;
-      if (bytes && e->vertices && info.zancada_vf[b]) {
+      if (bytes && e->vertices && info.zancada_vf[b] && !parche) {  // patches read by patch: the whole buffer
         const int64_t z = info.zancada_vf[b];
         const int64_t desde = (int64_t(vmin) * z + info.minimo_vf[b]) * 4;
         const int64_t hasta = (int64_t(vmax) * z + info.maximo_vf[b]) * 4;
@@ -2037,6 +2272,33 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   if (clase.sin_desenfoque) {
     especializacion |= kSpecSinDesenfoque;
   }
+  uint64_t firmadas_ps = 0;
+  if (ps) {
+    uint64_t firmadas = 0;  // the texture slots with a signed or biased channel; high half: those with an exponent
+    for (const SamplerShader& sampler : ps->samplers) {
+      if (sampler.registro < 32 && (compartidas[kPalabraSignos + sampler.registro] & 0xFF)) {
+        firmadas |= 1u << sampler.registro;
+      }
+      if (sampler.registro < 32 && (compartidas[kPalabraSignos + sampler.registro] >> 10)) {
+        firmadas |= uint64_t(1) << (32 + sampler.registro);
+      }
+    }
+    if (firmadas) {
+      ++dibujos_con_signo_;
+      // Each shader and set of slots once, to know which other versions would pay.
+      static std::unordered_map<uint64_t, bool> vistas;
+      if (vistas.size() < 2000 &&
+          vistas.emplace(XXH3_64bits_withSeed(&firmadas, sizeof(firmadas), InfoDe(*ps).huella), true).second) {
+        REXLOG_INFO("[deko3d] texturas con signo o exponente: PS {:016X} ranuras {:016X}", InfoDe(*ps).huella, firmadas);
+      }
+    } else {
+      ++dibujos_sin_signo_;
+    }
+    if (REXCVAR_GET(deko_sin_codigo_de_signos)) {
+      especializacion |= deko::kSpecSinSignos;
+      firmadas_ps = firmadas;
+    }
+  }
   uint32_t variante_ps = clase.variante;
   // nfsmw_nativo_z_temprana, the Vulkan path's rule: a pixel shader that can discard (alpha test or its own kill)
   // makes the GPU shade before testing depth, which only matters if the draw writes depth or stencil. When it only
@@ -2057,7 +2319,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   compartidas[64] = (r[kRegBooleanos] & 0xFFFF) | ((r[kRegBooleanos + 4] & 0xFFFF) << 16);
   compartidas[65] = 0;  // g_SwappedTexcoords
   if (!(r[gr::XE_GPU_REG_PA_SU_VTX_CNTL] & 0x1)) {  // PixelCenter::kD3DZero
-    const float medio[2] = {1.0f / viewport[2], -1.0f / std::abs(viewport[3])};
+    // Half a guest pixel: a whole host pixel when a 4x surface is drawn in sample space.
+    const float medio[2] = {pase_escala_ / viewport[2], -pase_escala_ / std::abs(viewport[3])};
     std::memcpy(&compartidas[66], medio, sizeof(medio));
   }
   std::memcpy(&compartidas[68], &umbral_alfa, sizeof(umbral_alfa));
@@ -2067,7 +2330,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // Byte 488: the first vertex of the draw. The draw rebases its indices by -vmin (dkCmdBufDrawIndexed's vertexOffset,
   // or from 0 without indices), so a shader that reads whole buffers by vertex index (Halo 3's translator, r0.x) adds
   // it back to gl_VertexID.
-  compartidas[122] = vmin;
+  compartidas[122] = parche ? desplazamiento : vmin;
   // Bytes 644 and 648: this draw's region of the memory export record buffer (its first dword, then how many records
   // fit; 0 = none, and the shader leaves the buffer alone).
   compartidas[161] = 0;
@@ -2078,6 +2341,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // Byte 640: host pixels per guest pixel along each axis (2 on a 4x MSAA target, drawn in sample space): the
   // translated pixel shaders' screen position (param_gen) is the guest pixel's.
   std::memcpy(&compartidas[160], &pase_escala_, sizeof(pase_escala_));
+  if (ps) {
+    AnotarPlano(p, r, *ps, tipo, con_indices ? n_indices : cuenta, vmin, claves, viewport, ndc);
+  }
   // Byte 492: the translated vertex shaders remap z from -w..w to 0..w when it is 1.0. Kept at 0: the depth is ZOFFSET +
   // ZSCALE * z in either clip space (CalcularEncuadre).
   const float z_opengl = 0.0f;
@@ -2131,8 +2397,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   cortar_sub(3);
 
   // --- Shaders
-  const DkShader* vs = ShaderDe(*p.vs, especializacion, ps ? InfoDe(*ps).interpoladores : 0u);
-  const DkShader* fs = ps ? ShaderDe(*ps, especializacion, 0, variante_ps) : (fs_vacio_valido_ ? &fs_vacio_ : nullptr);
+  const uint32_t especializacion_vs = (especializacion & ~deko::kSpecParche) | (parche ? deko::kSpecParche : 0u);
+  const DkShader* vs = ShaderDe(*p.vs, especializacion_vs, ps ? InfoDe(*ps).interpoladores : 0u);
+  const DkShader* fs = ps ? ShaderDe(*ps, especializacion, 0, variante_ps, firmadas_ps) : (fs_vacio_valido_ ? &fs_vacio_ : nullptr);
   if (!vs || !fs) {
     return Rechazar(60, "shader sin DKSH");
   }
@@ -2153,7 +2420,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     DkRasterizerState rs = Ceros<DkRasterizerState>();
     dkRasterizerStateDefaults(&rs);
     const bool frente = modo_sc & 0x1, dorso = (modo_sc >> 1) & 0x1;
-    rs.cullMode = frente && dorso ? DkFace_FrontAndBack : frente ? DkFace_Front : dorso ? DkFace_Back : DkFace_None;
+    rs.cullMode = parche ? DkFace_None : frente && dorso ? DkFace_FrontAndBack : frente ? DkFace_Front : dorso ? DkFace_Back : DkFace_None;
     // PA_SU_SC_MODE_CNTL.face: 1 = clockwise is the front. deko3d decides the facing in framebuffer coordinates
     // (row 0 at the top) like Vulkan, and the window positions are the same with a flipped viewport.
     rs.frontFace = (modo_sc & 0x4) ? DkFrontFace_CW : DkFrontFace_CCW;
@@ -2383,7 +2650,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         return Rechazar(13, "sin sitio en el anillo de subida");
       }
       uint32_t minimo, maximo;
-      if (indices_de_16) {
+      if (parche) {
+        std::memcpy(s.cpu, indices_parche_.data(), bytes_indices);
+      } else if (indices_de_16) {
         IndicesDe16<true>(indices_datos, n_indices, reinterpret_cast<uint16_t*>(s.cpu),
                           indices_orden == xenos::Endian::k8in16, minimo, maximo);
       } else {

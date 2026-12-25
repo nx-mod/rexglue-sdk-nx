@@ -1,5 +1,6 @@
 // rex::deko3d (from nfsmw-nx): the DKSH cache file. See rex/ui/deko3d/cache_dksh.h.
 
+#include <algorithm>
 #include <rex/ui/deko3d/cache_dksh.h>
 
 #include <rex/ui/deko3d/glsl.h>
@@ -151,6 +152,70 @@ std::vector<uint8_t> CacheDksh::Serializar() const {
 const std::vector<uint8_t>* CacheDksh::Buscar(const Clave& clave) const {
   const auto it = entradas_.find(clave);
   return it == entradas_.end() ? nullptr : &it->second;
+}
+
+bool CacheDksh::AbrirPaquete(const char* ruta, std::string& motivo) {
+  indice_.clear();
+  paquete_.reset(std::fopen(ruta, "rb"));
+  if (!paquete_) {
+    motivo = "no esta";
+    return false;
+  }
+  const auto fallo = [&](const char* m) {
+    motivo = m;
+    indice_.clear();
+    paquete_.reset();
+    return false;
+  };
+  uint8_t cabecera[kCabecera];
+  if (std::fread(cabecera, 1, sizeof(cabecera), paquete_.get()) != sizeof(cabecera) || U32(cabecera) != kMagia ||
+      U32(cabecera + 4) != kVersion) {
+    return fallo("no es un paquete de DKSH");
+  }
+  if (U64(cabecera + 8) != HuellaId()) {
+    return fallo("hecho por otro compilador");
+  }
+  const uint32_t n = U32(cabecera + 16);
+  std::vector<uint8_t> tabla(n <= kMaxEntradas ? size_t(n) * kEntrada : 0);
+  if (tabla.empty() || std::fread(tabla.data(), 1, tabla.size(), paquete_.get()) != tabla.size()) {
+    return fallo("indice danado");
+  }
+  uint64_t datos = kCabecera + tabla.size();
+  indice_.reserve(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint8_t* e = tabla.data() + size_t(i) * kEntrada;
+    const EntradaPaquete entrada{{U64(e), U32(e + 8), U32(e + 12)}, U32(e + 16), uint32_t(datos)};
+    if (entrada.bytes > kMaxDksh || datos > UINT32_MAX || (i && !(indice_.back().clave < entrada.clave))) {
+      return fallo("indice danado");
+    }
+    if (g_sal && U32(e + 20) != g_sal) {
+      return fallo("hecho con otro preludio del traductor");
+    }
+    indice_.push_back(entrada);
+    datos = (datos + entrada.bytes + 3) & ~uint64_t(3);
+  }
+  // A copy to the SD card that was cut short.
+  if (std::fseek(paquete_.get(), 0, SEEK_END) != 0 || uint64_t(std::ftell(paquete_.get())) != datos) {
+    return fallo("incompleto");
+  }
+  return true;
+}
+
+bool CacheDksh::EnPaquete(const Clave& clave) const {
+  const auto it = std::lower_bound(indice_.begin(), indice_.end(), clave,
+                                   [](const EntradaPaquete& e, const Clave& c) { return e.clave < c; });
+  return it != indice_.end() && it->clave == clave && it->bytes;
+}
+
+bool CacheDksh::LeerPaquete(const Clave& clave, std::vector<uint8_t>& dksh) {
+  const auto it = std::lower_bound(indice_.begin(), indice_.end(), clave,
+                                   [](const EntradaPaquete& e, const Clave& c) { return e.clave < c; });
+  if (it == indice_.end() || it->clave != clave || !it->bytes) {
+    return false;
+  }
+  dksh.resize(it->bytes);
+  return std::fseek(paquete_.get(), long(it->desplazamiento), SEEK_SET) == 0 &&
+         std::fread(dksh.data(), 1, dksh.size(), paquete_.get()) == dksh.size();
 }
 
 void CacheDksh::Anadir(const Clave& clave, std::vector<uint8_t> dksh) {

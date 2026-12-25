@@ -24,6 +24,7 @@
 #include <rex/x360/render_hooks.h>
 
 #include <array>
+#include <set>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -423,9 +424,9 @@ class RenderDk final : public DestinosNativos {
   // The DKSH of a library shader for that specialization value (masked) and, for a vertex shader, the
   // interpolators it keeps. nullptr if it cannot be had (logged once).
   // `variante_ps` (pixel shaders): kVariante* flags (nfsmw_dk_dibujos.cpp), part of the DKSH cache key; 0 is the
-  // library's shader as is.
+  // library's shader as is. `firmadas`: with deko::kSpecSinSignos, the texture slots that keep the sign code.
   const DkShader* ShaderDe(const EntradaShader& entrada, uint32_t especializacion, uint32_t salidas,
-                           uint32_t variante_ps = 0);
+                           uint32_t variante_ps = 0, uint64_t firmadas = 0);
   struct InfoShader {
     uint64_t huella = 0;      // HuellaSpirv
     uint32_t mascara = ~0u;    // MascaraEspecializacion
@@ -594,8 +595,9 @@ class RenderDk final : public DestinosNativos {
   // Halo 3 resolves the 1152x640 scene and a 288x160 downscale to the same address every frame, and both are
   // sampled. Swapped back into resueltas_ when that size is resolved again, so neither is recreated every frame.
   std::unordered_map<uint64_t, Resuelta> resueltas_otras_;
-  static uint64_t ClaveOtra(uint32_t base, uint32_t ancho, uint32_t alto, bool profundidad) {
-    return uint64_t(base) | uint64_t(ancho & 0x3FFF) << 32 | uint64_t(alto & 0x3FFF) << 46 | uint64_t(profundidad) << 60;
+  static uint64_t ClaveOtra(uint32_t base, uint32_t ancho, uint32_t alto, bool profundidad, bool flotante) {
+    return uint64_t(base) | uint64_t(ancho & 0x3FFF) << 32 | uint64_t(alto & 0x3FFF) << 46 | uint64_t(profundidad) << 60 |
+           uint64_t(flotante) << 61;
   }
   // Read-backs: kBytesLecturaRanura per work slot in one CPU-cached, GPU-uncached block
   std::vector<LecturasRanura> lecturas_;
@@ -629,6 +631,7 @@ class RenderDk final : public DestinosNativos {
   std::vector<std::vector<uint8_t>> marcas_;  // per slot: the category starting at each timestamp
   uint64_t gpu_ns_ = 0, gpu_trabajos_ = 0;
   std::array<uint64_t, kGpuCategorias> gpu_categorias_ns_{};
+  std::array<uint64_t, 3> hueco_ns_{};  // the idle time around the copy to the screen, since the last report
   // The clears by kind (kGpuSub*), inside gpu_categorias_ns_[kGpuBorrados]: at a pass's start, D3D fast clears,
   // stencil restores, new targets, pending clears and bands.
   static constexpr uint32_t kGpuSubBorradoPase = 32, kGpuSubBorradoRapido = 33, kGpuSubEstencil = 34,
@@ -646,6 +649,7 @@ class RenderDk final : public DestinosNativos {
   uint64_t borrados_saltados_ = 0;
   // Pixel shader variants in use (report): early depth, glow natural or soft.
   uint64_t dibujos_z_temprana_ = 0, dibujos_resplandor_ = 0;
+  uint64_t dibujos_con_signo_ = 0, dibujos_sin_signo_ = 0;  // since the last report
 
   // Textures, samplers, descriptors. Image descriptors: 0-2 the empty 2D, 3D and cube textures, then on demand.
   // A freed slot waits for the fence of the slot it was freed in.
@@ -693,12 +697,13 @@ class RenderDk final : public DestinosNativos {
     const EntradaShader* entrada;
     uint32_t especializacion;
     uint32_t salidas;
+    uint64_t firmadas = 0;
     bool operator==(const ClaveCargado&) const = default;
   };
   struct HashCargado {
     size_t operator()(const ClaveCargado& c) const {
       return std::hash<const void*>()(c.entrada) ^ (size_t(c.especializacion) * 0x9E3779B97F4A7C15ull) ^
-             (size_t(c.salidas) << 17);
+             (size_t(c.salidas) << 17) ^ (size_t(c.firmadas) * 0xC2B2AE3D27D4EB4Full);
     }
   };
   std::unordered_map<ClaveCargado, std::unique_ptr<DkShader>, HashCargado> cargados_;  // nullptr: failed
@@ -873,6 +878,16 @@ class RenderDk final : public DestinosNativos {
   DkGpuAddr compartidas_gpu_ = 0;
   uint64_t compartidas_trabajo_ = UINT64_MAX;
   float pase_escala_ = 1.0f;
+  void AnotarPlano(const PeticionDibujo& p, const uint32_t* r, const EntradaShader& ps, uint32_t tipo, uint32_t elementos,
+                   uint32_t vmin, const uint64_t claves[5], const float viewport[6], const float ndc[4]);
+  uint32_t planos_frontal_ = 0;
+  uint32_t visor_fotogramas_ = 0;
+  uint64_t visor_actual_ = 0, visor_siguiente_ = 0;
+  std::vector<uint32_t> indices_parche_;  // the triangles of the current patch draw
+  std::set<uint64_t> firmas_plano_;
+  std::set<uint64_t> firmas_plano_texto_;
+  std::set<uint64_t> firmas_parche_;  // the kinds of patch draw refused, already logged
+  std::set<uint64_t> firmas_copia_, firmas_lectura_;  // the kinds of copy and of resolved texture read already logged
 
   // Output: the guest output pass and the game's gamma ramp
   DkShader vs_salida_{};
