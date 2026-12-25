@@ -37,8 +37,8 @@
 #include <malloc.h>
 #include <unistd.h>
 
-#include <rex/logging.h>
-#include <rex/memory/mapped_memory.h>
+#include <rex/logging/logger.h>
+#include <rex/memory/virtual_memory.h>
 
 namespace rex::memory {
 

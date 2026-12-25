@@ -127,6 +127,10 @@ RexSwitchHandle RexSwitchHandleFor(pthread_t thread);
 
 int RexSwitchPauseThread(pthread_t thread);
 int RexSwitchResumeThread(pthread_t thread);
+/* Program counter of a thread that RexSwitchPauseThread paused. */
+bool RexSwitchPausedThreadPC(pthread_t thread, uint64_t* pc);
+/* CPU time the current thread has used, in milliseconds. */
+int64_t RexSwitchCurrentThreadCpuMs(void);
 
 /*
  * --- the priority scheme -------------------------------------------------

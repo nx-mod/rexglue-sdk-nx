@@ -80,7 +80,26 @@ if (APPLE)
 endif ()
 
 # rexbase and, for the seh files, rexppc
-if (WIN32)
+if (REXGLUE_PLATFORM_SWITCH)
+  # Horizon with newlib: the POSIX sources that build there, and switch/ for the rest.
+  target_sources(
+    rexbase
+    PRIVATE platform/console_posix.cpp
+            platform/env_posix.cpp
+            socket_posix.cpp
+            threading_posix.cpp
+            utf8_posix.cpp
+            switch/dynlib_switch.cpp
+            switch/exception_handler_switch.cpp
+            switch/fiber_switch.cpp
+            switch/guest_memory_switch.cpp
+            switch/mapped_memory_switch.cpp
+            switch/memory_switch.cpp
+            switch/platform_switch.cpp
+            switch/switch_libc_supplement.c
+            switch/threading_switch.cpp
+  )
+elseif (WIN32)
   target_sources(
     rexbase
     PRIVATE clock_win.cpp
@@ -178,6 +197,8 @@ target_link_libraries(
 
 if (WIN32)
   target_link_libraries(rexbase PRIVATE winmm ws2_32)
+elseif (REXGLUE_PLATFORM_SWITCH)
+  # iconv is in newlib.
 else ()
   find_package(Iconv REQUIRED)
   target_link_libraries(rexbase PUBLIC Iconv::Iconv)

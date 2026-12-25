@@ -31,7 +31,7 @@
 
 #if REX_PLATFORM_SWITCH
 
-#include <rex/thread/fiber.h>
+#include <rex/platform/thread.h>
 
 #include <cassert>
 #include <cstdint>
@@ -39,7 +39,7 @@
 
 namespace {
 
-using Ctx = rex::thread::Fiber::Context;
+using Ctx = rex::platform::Fiber::Context;
 
 // The assembly below indexes by fixed offset. If someone reorders Context, this
 // fails at compile time instead of corrupting the stack at run time.
@@ -115,9 +115,15 @@ __asm__(
     "    b   rex_fiber_trampoline\n"
     ".size rex_fiber_entry, .-rex_fiber_entry\n");
 
-namespace rex::thread {
+namespace rex::platform {
 
-thread_local Fiber* Fiber::tls_current_ = nullptr;
+namespace {
+thread_local Fiber* tls_current_ = nullptr;
+}
+
+Fiber* Fiber::GetCurrent() {
+  return tls_current_;
+}
 
 Fiber* Fiber::ConvertCurrentThread() {
   auto* f = new Fiber();
@@ -161,12 +167,12 @@ void Fiber::Destroy() {
   delete this;
 }
 
-}  // namespace rex::thread
+}  // namespace rex::platform
 
 extern "C" [[noreturn]] void rex_fiber_trampoline(void) {
   // SwitchTo set tls_current_ before jumping here, just as the POSIX backend
   // does with its Trampoline.
-  rex::thread::Fiber* f = rex::thread::Fiber::Current();
+  rex::platform::Fiber* f = rex::platform::Fiber::GetCurrent();
   f->entry_(f->arg_);
   // entry_ must not return: there is no context to go back to, this fiber's
   // stack ends here.

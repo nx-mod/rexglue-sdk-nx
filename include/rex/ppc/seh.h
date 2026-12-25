@@ -31,6 +31,12 @@
 
 #if !REX_PLATFORM_WIN32
 #include <setjmp.h>
+#if REX_PLATFORM_SWITCH && !defined(sigsetjmp)
+// newlib has no signal mask to save, so it leaves these out.
+#define sigjmp_buf jmp_buf
+#define sigsetjmp(env, save_mask) setjmp(env)
+#define siglongjmp(env, value) longjmp(env, value)
+#endif
 #endif
 
 namespace rex::platform {

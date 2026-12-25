@@ -86,6 +86,23 @@ class REX_API DynamicLibrary : public rex::MoveOnly {
   std::string last_error_;
 };
 
+#if REX_PLATFORM_SWITCH
+/**
+ * One symbol of a library linked into the program in place of a shared library, such as a
+ * recompiled guest DLL.
+ */
+struct StaticLibrarySymbol {
+  const char* name;
+  void* address;
+};
+
+/**
+ * Registers a linked library. DynamicLibrary::Load then finds it by name, and GetRawSymbol returns
+ * the addresses given here. Call it from a static constructor.
+ */
+void RegisterStaticLibrary(const char* name, const StaticLibrarySymbol* symbols, size_t count);
+#endif
+
 #if REX_PLATFORM_WIN32
 /**
  * Finds a section of a loaded image by name.

@@ -20,7 +20,7 @@ add_library(
 )
 if (WIN32)
   target_sources(rexfilesystem-objects PRIVATE host_file_win.cpp)
-elseif (UNIX)
+elseif (UNIX OR REXGLUE_PLATFORM_SWITCH)
   target_sources(rexfilesystem-objects PRIVATE host_file_posix.cpp)
 endif ()
 set_target_properties(

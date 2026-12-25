@@ -307,6 +307,15 @@ bool GuestAddressSpace::Initialize() {
     return false;
   }
   mapping_base_ = views_.all_views[0];
+#elif REX_PLATFORM_SWITCH
+  // Horizon chooses the address of the window that CreateFileMappingHandle reserved, so the views
+  // are placed inside it.
+  mapping_base_ = static_cast<u8*>(rex::memory::GetFileMappingBase(mapping_));
+  if (!mapping_base_ || MapViews(mapping_base_)) {
+    REXSYS_ERROR("Unable to map the guest views into the Switch guest window.");
+    REX_ASSERT_ALWAYS();
+    return false;
+  }
 #else
   mapping_base_ = 0;
   for (size_t n = 32; n < 64; n++) {
@@ -359,10 +368,15 @@ bool GuestAddressSpace::Initialize() {
                               kernel::kMemoryAllocationReserve | kernel::kMemoryAllocationCommit,
                               kernel::kMemoryProtectRead | kernel::kMemoryProtectWrite);
 
-  // Precommit the physical range so the GPU never page faults on it.
+#if !REX_PLATFORM_SWITCH
+  // Precommit the physical range so the GPU never page faults on it. Not on the Switch: every
+  // chunk is also mapped into the other views of physical memory, and 512 MB in five views passes
+  // the limit on mapped memory of the process. There the first access commits it, in
+  // exception_handler_switch.cpp.
   rex::memory::AllocFixed(heaps_.physical.TranslateRelative(0), heaps_.physical.GetHeapSize(),
                           rex::memory::AllocationType::kCommit,
                           rex::memory::PageAccess::kReadWrite);
+#endif
 
   if (!ReserveMMIOBlocks()) {
     REXSYS_ERROR("Unable to reserve the MMIO register blocks");
@@ -929,7 +943,20 @@ static bool IsRawPhysicalView(const BaseHeap& heap) {
 }
 
 static rex::memory::PageAccess HostAccessFor(const BaseHeap& heap, u32 protect) {
-  return IsRawPhysicalView(heap) ? rex::memory::PageAccess::kReadWrite : ToPageAccess(protect);
+  if (IsRawPhysicalView(heap)) {
+    return rex::memory::PageAccess::kReadWrite;
+  }
+  const rex::memory::PageAccess access = ToPageAccess(protect);
+#if REX_PLATFORM_SWITCH
+  // The guest window has no read only pages: they are unmapped and the exception handler emulates
+  // each read, 2 us apiece. The constants of the XEX are in such pages, so outside physical memory
+  // read only becomes read write. Physical memory keeps it, since the write watches need the fault.
+  if (access == rex::memory::PageAccess::kReadOnly &&
+      heap.GetHeapType() != kernel::HeapType::kGuestPhysical) {
+    return rex::memory::PageAccess::kReadWrite;
+  }
+#endif
+  return access;
 }
 
 u32 FromPageAccess(rex::memory::PageAccess protect) {
@@ -1706,7 +1733,7 @@ bool BaseHeap::ProtectLocked(u32 address, u32 size, u32 protect, u32* old_protec
   // Guest pages smaller than host pages are reconciled after the page table update.
   if (page_size_ >= memory_->system_page_size_ && !IsRawPhysicalView(*this)) {
     const u32 host_page_size = memory_->system_page_size_;
-    const rex::memory::PageAccess access = ToPageAccess(protect);
+    const rex::memory::PageAccess access = HostAccessFor(*this, protect);
     const u64 guest_byte_start = static_cast<u64>(start_page_number) << page_size_shift_;
     const u64 guest_byte_end = (static_cast<u64>(end_page_number) + 1) << page_size_shift_;
     const u32 host_page_first =
@@ -1752,7 +1779,12 @@ bool BaseHeap::ProtectLocked(u32 address, u32 size, u32 protect, u32* old_protec
     }
 
     if (old_protect) {
+#if REX_PLATFORM_SWITCH
+      // The host access is not always the guest's, see HostAccessFor.
+      *old_protect = page_table_[start_page_number].current_protect;
+#else
       *old_protect = FromPageAccess(old_protect_access);
+#endif
     }
   } else {
     if (old_protect) {

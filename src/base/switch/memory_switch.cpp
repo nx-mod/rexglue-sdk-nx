@@ -41,8 +41,8 @@
 
 #include <malloc.h>
 
-#include <rex/logging.h>
-#include <rex/memory/utils.h>
+#include <rex/logging/logger.h>
+#include <rex/memory/virtual_memory.h>
 
 #include "guest_memory_switch.h"
 
@@ -93,11 +93,11 @@ bool InWindow(void* p, size_t len) {
 
 }  // namespace
 
-size_t page_size() {
+size_t GetPageSize() {
   return kPage;
 }
 
-size_t allocation_granularity() {
+size_t GetAllocationGranularity() {
   return kPage;
 }
 
@@ -266,6 +266,13 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
   }
   return kSwitchMapping;
 }
+
+std::filesystem::path CreateFileMappingName(std::string_view prefix) {
+  // The guest memory window has no name. The callers only pass it back.
+  return std::filesystem::path(prefix);
+}
+
+void RemoveStaleFileMappings(std::string_view) {}
 
 void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
   (void)path;

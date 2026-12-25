@@ -176,6 +176,10 @@ rexgpu_xenos_library(
 target_compile_definitions(rexgpu-xenos-null PRIVATE REX_GPU_XENOS_STATIC)
 target_link_libraries(rexgpu-xenos-null PRIVATE rexgpu-xenos-base)
 
+if (REXGLUE_PLATFORM_SWITCH)
+  return() # the title brings the deko3d driver
+endif ()
+
 rexgpu_xenos_library(
   rexgpu-xenos-vulkan gpu-xenos-vulkan "ReXGlue Xenos GPU emulation on Vulkan"
   ${REXGPU_XENOS_VULKAN_ALL}

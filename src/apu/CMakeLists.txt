@@ -21,4 +21,6 @@ endforeach ()
 rex_target_pch(rexapu-objects)
 rexglue_add_version_resource(rexapu DESCRIPTION "ReXGlue audio")
 
-add_subdirectory(sdl3)
+if (NOT REXGLUE_PLATFORM_SWITCH)
+  add_subdirectory(sdl3)
+endif ()

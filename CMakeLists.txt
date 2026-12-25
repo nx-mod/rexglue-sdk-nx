@@ -399,8 +399,11 @@ message(STATUS "===========================================")
 
 include(cmake/rexglue_export_targets.cmake)
 
-# SDK install/export rules (skipped when consumed as a subdirectory)
-if (PROJECT_IS_TOP_LEVEL)
+# SDK install/export rules (skipped when consumed as a subdirectory
+# or for the Switch, whose games build the SDK with them).
+if (REXGLUE_PLATFORM_SWITCH AND PROJECT_IS_TOP_LEVEL)
+  # Nothing to install: this only checks that the SDK builds.
+elseif (PROJECT_IS_TOP_LEVEL)
   include(cmake/rexglue_install.cmake)
 else ()
   # When consumed via add_subdirectory(), provide the same interface as find_package().

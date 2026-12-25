@@ -1,7 +1,8 @@
 #include <rex/platform/socket.h>
 #include <rex/platform.h>
 
-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
+static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_SWITCH,
+              "This file is POSIX-only");
 
 #include <algorithm>
 #include <cerrno>
@@ -81,7 +82,10 @@ u32 GetSocketError() {
 #endif
       {EINPROGRESS, 10035},   {EALREADY, 10037},        {ENOTSOCK, 10038},
       {EDESTADDRREQ, 10039},  {EMSGSIZE, 10040},        {EPROTOTYPE, 10041},
-      {ENOPROTOOPT, 10042},   {EPROTONOSUPPORT, 10043}, {ESOCKTNOSUPPORT, 10044},
+      {ENOPROTOOPT, 10042},   {EPROTONOSUPPORT, 10043},
+#if defined(ESOCKTNOSUPPORT)
+      {ESOCKTNOSUPPORT, 10044},
+#endif
       {EOPNOTSUPP, 10045},
 #if ENOTSUP != EOPNOTSUPP
       {ENOTSUP, 10045},
@@ -90,7 +94,11 @@ u32 GetSocketError() {
       {EADDRNOTAVAIL, 10049}, {ENETDOWN, 10050},        {ENETUNREACH, 10051},
       {ENETRESET, 10052},     {ECONNABORTED, 10053},    {ECONNRESET, 10054},
       {ENOBUFS, 10055},       {EISCONN, 10056},         {ENOTCONN, 10057},
-      {EPIPE, 10058},         {ESHUTDOWN, 10058},       {ETOOMANYREFS, 10059},
+      {EPIPE, 10058},
+#if defined(ESHUTDOWN)
+      {ESHUTDOWN, 10058},
+#endif
+      {ETOOMANYREFS, 10059},
       {ETIMEDOUT, 10060},     {ECONNREFUSED, 10061},    {ELOOP, 10062},
       {ENAMETOOLONG, 10063},  {EHOSTDOWN, 10064},       {EHOSTUNREACH, 10065},
   };

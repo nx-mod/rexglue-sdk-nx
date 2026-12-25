@@ -55,7 +55,7 @@ DynamicLibrary::~DynamicLibrary() {
   Close();
 }
 
-DynamicLibrary::DynamicLibrary(DynamicLibrary&& other) noexcept : handle_(other.handle_) {
+DynamicLibrary::DynamicLibrary(DynamicLibrary&& other) noexcept : handle_(other.handle_), last_error_(std::move(other.last_error_)) {
   other.handle_ = nullptr;
 }
 
@@ -63,6 +63,7 @@ DynamicLibrary& DynamicLibrary::operator=(DynamicLibrary&& other) noexcept {
   if (this != &other) {
     Close();
     handle_ = other.handle_;
+    last_error_ = std::move(other.last_error_);
     other.handle_ = nullptr;
   }
   return *this;
@@ -79,10 +80,16 @@ bool DynamicLibrary::Load(const std::filesystem::path& path, SymbolResolution mo
   for (auto& library : StaticLibraries()) {
     if (stem == library.name) {
       handle_ = &library;
+      last_error_.clear();
       return true;
     }
   }
+  last_error_ = "not linked into the program";
   return false;
+}
+
+bool DynamicLibrary::Attach(const std::filesystem::path& path) {
+  return Load(path);
 }
 
 void DynamicLibrary::Close() {

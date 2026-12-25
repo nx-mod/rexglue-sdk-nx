@@ -12,6 +12,8 @@ add_library(
 )
 if (WIN32)
   target_sources(rexppc PRIVATE seh_win.cpp)
+elseif (REXGLUE_PLATFORM_SWITCH)
+  target_sources(rexppc PRIVATE seh_switch.cpp)
 else ()
   target_sources(rexppc PRIVATE seh_posix.cpp)
 endif ()

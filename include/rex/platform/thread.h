@@ -312,6 +312,11 @@ std::jthread Spawn(std::string_view name, F&& fn) {
 #include <vector>
 #endif
 
+#if REX_PLATFORM_SWITCH
+/** The first C++ code of a new fiber, called from the assembly of fiber_switch.cpp. */
+extern "C" [[noreturn]] void rex_fiber_trampoline();
+#endif
+
 namespace rex::platform {
 
 /**
@@ -350,6 +355,27 @@ struct REX_API Fiber {
 #if REX_PLATFORM_WIN32
   void* handle_ = nullptr;
   bool is_thread_fiber_ = false;
+#elif REX_PLATFORM_SWITCH
+ public:
+  /**
+   * The registers a call must preserve (AAPCS64), all that a cooperative switch has to save.
+   * fiber_switch.cpp reads them from assembly at fixed offsets and checks the offsets.
+   */
+  struct Context {
+    u64 x19, x20, x21, x22, x23, x24, x25, x26, x27, x28;
+    u64 fp;
+    u64 lr; /**< Where the switch returns to. */
+    u64 sp;
+    u64 d8, d9, d10, d11, d12, d13, d14, d15; /**< The low 64 bits. */
+  };
+
+ private:
+  Context context_{};
+  std::vector<u8> stack_;
+  void (*entry_)(void*) = nullptr;
+  void* arg_ = nullptr;
+  bool is_thread_fiber_ = false;
+  friend void ::rex_fiber_trampoline();
 #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
   ucontext_t context_{};
   std::vector<u8> stack_;

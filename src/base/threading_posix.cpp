@@ -14,7 +14,8 @@
 #include <rex/platform/thread.h>
 #include <rex/platform/sync.h>
 
-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
+static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_SWITCH,
+              "This file is POSIX-only");
 
 #include <signal.h>
 
@@ -48,11 +49,16 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <cstdio>
 
 #include <mach/mach.h>
-#else
+#elif REX_PLATFORM_LINUX
 #include <sys/eventfd.h>
 #endif
 #include <sys/socket.h>
+#if REX_PLATFORM_SWITCH
+// Affinity, priorities, thread ids and suspension, which newlib lacks.
+#include "base/switch/threading_switch.h"
+#else
 #include <sys/syscall.h>
+#endif
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -64,7 +70,9 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <rex/platform/timer.h>
 #include <rex/utility.h>
 
+#if !REX_PLATFORM_SWITCH
 #include "base/signal_context.h"
+#endif
 
 #include <sched.h>
 
@@ -155,7 +163,7 @@ inline timespec DurationToTimeSpec(std::chrono::duration<Rep, Period> duration) 
 enum class SignalType : u8 { kThreadSuspend, kThreadUserCallback, kCount };
 
 int GetSystemSignal(SignalType num) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || REX_PLATFORM_SWITCH
   // macOS has no realtime signals (SIGRTMIN..SIGRTMAX), so the two user defined signals are used.
   switch (num) {
     case SignalType::kThreadSuspend:
@@ -176,6 +184,12 @@ int GetSystemSignal(SignalType num) {
 /** A mutex whose holder takes no thread suspend signal until it unlocks. */
 class SuspendSafeMutex {
  public:
+#if REX_PLATFORM_SWITCH
+  // There is no suspend signal: a thread is paused from outside, at any instruction. Suspend and
+  // SuspendIf hold the state mutex of the target while they pause it, so the target never holds it.
+  void lock() { mutex_.lock(); }
+  void unlock() { mutex_.unlock(); }
+#else
   void lock() {
     if (depth++ == 0) {
       sigset_t suspend;
@@ -192,6 +206,7 @@ class SuspendSafeMutex {
       pthread_sigmask(SIG_SETMASK, &saved_mask, nullptr);
     }
   }
+#endif
 
   template <typename Predicate>
   void Wait(std::condition_variable& signal, Predicate ready) {
@@ -201,13 +216,15 @@ class SuspendSafeMutex {
   }
 
  private:
+#if !REX_PLATFORM_SWITCH
   static inline thread_local u32 depth = 0;
   static inline thread_local sigset_t saved_mask;
+#endif
   std::mutex mutex_;
 };
 
 SignalType GetSystemSignalType(int num) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || REX_PLATFORM_SWITCH
   switch (num) {
     case SIGUSR1:
       return SignalType::kThreadSuspend;
@@ -225,8 +242,14 @@ SignalType GetSystemSignalType(int num) {
 std::array<std::atomic<bool>, static_cast<size_t>(SignalType::kCount)> g_signal_handler_installed =
     {};
 
+#if !REX_PLATFORM_SWITCH
 static void SignalHandler(int signal, siginfo_t* info, void* context);
+#endif
 
+#if REX_PLATFORM_SWITCH
+// newlib accepts sigaction and pthread_kill, but Horizon never delivers the signal.
+void InstallSignalHandler(SignalType) {}
+#else
 void InstallSignalHandler(SignalType type) {
   bool expected = false;
   if (!g_signal_handler_installed[static_cast<size_t>(type)].compare_exchange_strong(expected,
@@ -241,12 +264,15 @@ void InstallSignalHandler(SignalType type) {
     g_signal_handler_installed[static_cast<size_t>(type)] = false;
   }
 }
+#endif
 
 void WidenProcessAffinity() {}
 
 u32 GetCallerSystemThreadID() {
 #if defined(__APPLE__)
   return static_cast<u32>(pthread_mach_thread_np(pthread_self()));
+#elif REX_PLATFORM_SWITCH
+  return RexSwitchCurrentThreadId();
 #else
   return static_cast<u32>(syscall(SYS_gettid));
 #endif
@@ -288,6 +314,8 @@ std::chrono::milliseconds GetCurrentThreadCPUTime() {
   return std::chrono::seconds(info.user_time.seconds + info.system_time.seconds) +
          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::microseconds(
              info.user_time.microseconds + info.system_time.microseconds));
+#elif REX_PLATFORM_SWITCH
+  return std::chrono::milliseconds(RexSwitchCurrentThreadCpuMs());
 #else
   timespec now{};
   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
@@ -830,6 +858,9 @@ class PosixCondition<Event> : public PosixConditionBase {
     }
     poll_read_ = ends[0];
     poll_write_ = ends[1];
+#elif REX_PLATFORM_SWITCH
+    // Horizon has neither eventfd nor pipes. The caller falls back to polling with a timeout.
+    return -1;
 #else
     poll_read_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     poll_write_ = poll_read_;
@@ -1271,6 +1302,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
 #if defined(__APPLE__)
   u32 GetSystemID() const { return static_cast<u32>(pthread_mach_thread_np(thread_)); }
+#elif REX_PLATFORM_SWITCH
+  // pthread_t is a pointer in newlib.
+  u32 GetSystemID() const { return static_cast<u32>(reinterpret_cast<uintptr_t>(thread_)); }
 #else
   u32 GetSystemID() const { return static_cast<u32>(thread_); }
 #endif
@@ -1375,6 +1409,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
 #if defined(__APPLE__)
     // macOS has no sigqueue, so pthread_kill delivers the signal without the sigval payload.
     int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
+#elif REX_PLATFORM_SWITCH
+    // The queue runs at the thread's next alertable wait, which waiter_.Wake() above ends.
+    int result = 0;
 #else
     sigval value{};
     value.sival_ptr = this;
@@ -1471,6 +1508,12 @@ class PosixCondition<Thread> : public PosixConditionBase {
       if (state_ == State::kSuspended) {
         state_ = State::kRunning;
       }
+#if REX_PLATFORM_SWITCH
+      if (paused_) {
+        paused_ = false;
+        RexSwitchResumeThread(thread_);
+      }
+#endif
       if (token_owed_) {
         token_owed_ = false;
         // Async signal safe wakeup for WaitSuspended().
@@ -1508,6 +1551,15 @@ class PosixCondition<Thread> : public PosixConditionBase {
     if (already_suspended) {
       return true;
     }
+#if REX_PLATFORM_SWITCH
+    if (RexSwitchPauseThread(thread_) != 0) {
+      --suspend_count_;
+      state_ = prev_state;
+      return false;
+    }
+    paused_ = true;
+    return true;
+#else
     park_requests_.fetch_add(1, std::memory_order_acq_rel);
     if (pthread_kill(thread_, GetSystemSignal(SignalType::kThreadSuspend)) != 0) {
       park_requests_.fetch_sub(1, std::memory_order_acq_rel);
@@ -1517,6 +1569,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
     }
     token_owed_ = true;
     return true;
+#endif
   }
 
   bool SuspendIf(Thread::RedirectFilter filter, void* context) {
@@ -1525,6 +1578,29 @@ class PosixCondition<Thread> : public PosixConditionBase {
       return false;
     }
     std::lock_guard redirect_lock(redirect_mutex_);
+#if REX_PLATFORM_SWITCH
+    // Horizon pauses the thread and shows its registers, so the filter runs here.
+    std::unique_lock state_lock(state_mutex_);
+    if (state_ == State::kFinished) {
+      return false;
+    }
+    if (suspend_count_ > 0) {
+      ++suspend_count_;
+      return true;
+    }
+    if (RexSwitchPauseThread(thread_) != 0) {
+      return false;
+    }
+    uint64_t pc = 0;
+    if (!RexSwitchPausedThreadPC(thread_, &pc) || !filter(pc, context)) {
+      RexSwitchResumeThread(thread_);
+      return false;
+    }
+    paused_ = true;
+    suspend_count_ = 1;
+    state_ = State::kSuspended;
+    return true;
+#else
     {
       std::unique_lock lock(state_mutex_);
       if (state_ == State::kFinished) {
@@ -1565,8 +1641,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
     token_owed_ = false;
     state_ = State::kRunning;
     return false;
+#endif
   }
 
+#if REX_PLATFORM_SWITCH
+  // Horizon lets no program change the registers of a thread, so none can be sent elsewhere.
+  bool Redirect(Thread::RedirectFilter, void*, void (*)()) { return false; }
+#else
   void HandleSuspend(void* signal_context) {
     if (suspend_pending_.exchange(false, std::memory_order_acq_rel)) {
       if (!suspend_filter_(SignalPC(signal_context), suspend_filter_context_)) {
@@ -1634,6 +1715,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
     target();
 #endif
   }
+#endif  // REX_PLATFORM_SWITCH
 
   void WaitStarted() const {
     std::unique_lock lock(state_mutex_);
@@ -1697,6 +1779,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
   u32 suspend_count_; /**< Protected by state_mutex_. */
   /** True when a WaitSuspended() consumer will drain one suspend_sem_ token on 1 -> 0 Resume. */
   bool token_owed_ = false;
+#if REX_PLATFORM_SWITCH
+  bool paused_ = false; /**< Paused by the kernel until Resume. Protected by state_mutex_. */
+#endif
 #if defined(__APPLE__)
   sem_t* suspend_sem_ = SEM_FAILED;
   sem_t* GetSuspendSemPtr() { return suspend_sem_; }
@@ -1883,7 +1968,12 @@ int SocketPrepare(SocketHandle handle, WaitHandle* event) {
   if (fcntl(static_cast<int>(handle), F_SETFL, flags | O_NONBLOCK) == -1) {
     return -1;
   }
+#if REX_PLATFORM_SWITCH
+  (void)event;  // Events have no descriptor here, WaitSockets polls in slices.
+  return 0;
+#else
   return EventPollFD(event) == -1 ? -1 : 0;
+#endif
 }
 
 WaitResult WaitSockets(std::span<const SocketWait> sockets, bool alertable,
@@ -1912,7 +2002,25 @@ WaitResult WaitSockets(std::span<const SocketWait> sockets, bool alertable,
   }
   const auto deadline = MakeDeadline(timeout);
   ScopedAlertableState alertable_state_guard(alertable);
-#if defined(__APPLE__)
+#if REX_PLATFORM_SWITCH
+  // No descriptor tells poll about an event or a user callback, so a wait never lasts longer than
+  // one slice. Returning success early is allowed: the callers check the sockets and the events
+  // again after every wait.
+  constexpr std::chrono::milliseconds kSlice{10};
+  if (alertable && DispatchCurrentThreadUserCallback()) {
+    return WaitResult::kUserCallback;
+  }
+  const bool whole = timeout <= kSlice;
+  const int ready = poll(fds.data(), fds.size(), static_cast<int>((whole ? timeout : kSlice).count()));
+  if (alertable && DispatchCurrentThreadUserCallback()) {
+    return WaitResult::kUserCallback;
+  }
+  if (ready < 0) {
+    return WaitResult::kFailed;
+  }
+  (void)deadline;
+  return ready > 0 || !whole ? WaitResult::kSuccess : WaitResult::kTimeout;
+#elif defined(__APPLE__)
   PosixCondition<Thread>* thread = alertable ? CurrentThreadCondition() : nullptr;
   const size_t socket_fds = fds.size();
   if (thread && thread->WakeReadFD() != -1) {
@@ -2181,11 +2289,13 @@ class PosixThread : public PosixConditionHandle<Thread> {
     return handle_.SuspendIf(filter, context);
   }
 
+#if !REX_PLATFORM_SWITCH
   void HandleSuspend(void* signal_context) { handle_.HandleSuspend(signal_context); }
 
   void HandleRedirect(int signal, void* signal_context) {
     handle_.HandleRedirect(signal, signal_context);
   }
+#endif
 };
 
 thread_local PosixThread* g_current_thread = nullptr;
@@ -2200,6 +2310,13 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
 #endif
   SetCurrentThreadName("");
   PrepareThreadForCrash();
+#if REX_PLATFORM_SWITCH
+  // Other threads change the priority, the cores and the activity of this one by its handle.
+  struct Registered {
+    Registered() { RexSwitchRegisterCurrentThread(); }
+    ~Registered() { RexSwitchUnregisterCurrentThread(); }
+  } registered;
+#endif
 
   std::unique_ptr<ThreadStartData> start_data(static_cast<ThreadStartData*>(parameter));
   REX_ASSERT(start_data != nullptr);
@@ -2272,6 +2389,9 @@ Thread* Thread::GetCallingThread() {
   InstallSignalHandler(SignalType::kThreadUserCallback);
 
   pthread_t handle = pthread_self();
+#if REX_PLATFORM_SWITCH
+  RexSwitchRegisterCurrentThread();
+#endif
 
   g_owned_current_thread = std::make_unique<PosixThread>(handle);
   g_current_thread = g_owned_current_thread.get();
@@ -2304,6 +2424,7 @@ void SetCurrentThreadPriority(i32 priority) {
   ApplyThreadPriority(pthread_self(), priority);
 }
 
+#if !REX_PLATFORM_SWITCH
 static void SignalHandler(int signal, siginfo_t* /*info*/, void* context) {
   switch (GetSystemSignalType(signal)) {
     case SignalType::kThreadSuspend: {
@@ -2321,5 +2442,6 @@ static void SignalHandler(int signal, siginfo_t* /*info*/, void* context) {
       REX_ASSERT_ALWAYS();
   }
 }
+#endif
 
 }  // namespace rex::platform

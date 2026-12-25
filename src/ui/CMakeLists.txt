@@ -45,4 +45,6 @@ endforeach ()
 rex_target_pch(rexui-objects)
 rexglue_add_version_resource(rexui DESCRIPTION "ReXGlue UI")
 
-add_subdirectory(sdl3)
+if (NOT REXGLUE_PLATFORM_SWITCH)
+  add_subdirectory(sdl3)
+endif ()

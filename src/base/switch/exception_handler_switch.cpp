@@ -78,7 +78,7 @@
 #include <cstring>
 #include <utility>
 
-#include <rex/exception_handler.h>
+#include <rex/platform/exception_handler.h>
 
 #include <switch.h>
 
@@ -505,9 +505,9 @@ extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump*
   busy.clear();
 }
 
-namespace rex::arch {
+namespace rex::platform {
 
-static_assert(sizeof(vec128_t) == 16, "vec128_t ya no mide 16 bytes");
+static_assert(sizeof(VectorRegister) == 16, "VectorRegister ya no mide 16 bytes");
 static_assert(sizeof(FpuRegister) == 16, "FpuRegister ya no mide 16 bytes");
 
 namespace {
@@ -571,7 +571,7 @@ void FillContext(HostThreadContext& tc, const ThreadExceptionDump* ctx) {
   tc.fpcr = static_cast<uint32_t>(fpcr);
 
   for (int i = 0; i < 32; ++i) {
-    std::memcpy(&tc.v[i], &ctx->fpu_gprs[i], sizeof(vec128_t));
+    std::memcpy(&tc.v[i], &ctx->fpu_gprs[i], sizeof(VectorRegister));
   }
 }
 
@@ -580,7 +580,7 @@ void FillContext(HostThreadContext& tc, const ThreadExceptionDump* ctx) {
  * POSIX.
  */
 void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadExceptionDump* ctx) {
-  uint32_t xm = ex.modified_x_registers();
+  uint32_t xm = ex.GetModifiedXRegisters();
   while (xm) {
     const unsigned i = static_cast<unsigned>(__builtin_ctz(xm));
     xm &= xm - 1;
@@ -592,7 +592,7 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
       ctx->lr.x = tc.x[30];
     }
   }
-  uint32_t vm = ex.modified_v_registers();
+  uint32_t vm = ex.GetModifiedVRegisters();
   while (vm) {
     const unsigned i = static_cast<unsigned>(__builtin_ctz(vm));
     vm &= vm - 1;
@@ -769,7 +769,7 @@ void ExceptionHandler::Install(Handler fn, void* data) {
       return;
     }
   }
-  assert_always("Too many exception handlers installed");
+  REX_ASSERT_ALWAYS("Too many exception handlers installed");
 }
 
 void ExceptionHandler::Uninstall(Handler fn, void* data) {
@@ -785,7 +785,7 @@ void ExceptionHandler::Uninstall(Handler fn, void* data) {
   }
 }
 
-}  // namespace rex::arch
+}  // namespace rex::platform
 
 /*
  * The libnx entry point.
@@ -796,7 +796,7 @@ void ExceptionHandler::Uninstall(Handler fn, void* data) {
  * in. If it is ever split out, it has to go directly into the executable, like runtime_switch.cpp.
  */
 extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
-  rex::arch::HandleSwitchException(ctx);
+  rex::platform::HandleSwitchException(ctx);
 }
 
 #endif  // REX_PLATFORM_SWITCH

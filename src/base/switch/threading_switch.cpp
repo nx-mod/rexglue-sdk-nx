@@ -10,7 +10,7 @@
 
 #if REX_PLATFORM_SWITCH
 
-#include "threading_switch.h"
+#include "base/switch/threading_switch.h"
 
 /*
  * switch.h is included here, privately. This file uses none of the rex::thread
@@ -223,6 +223,25 @@ int RexSwitchResumeThread(pthread_t thread) {
   if (h == REX_SWITCH_INVALID_HANDLE)
     return ESRCH;
   return R_SUCCEEDED(svcSetThreadActivity(h, ThreadActivity_Runnable)) ? 0 : EPERM;
+}
+
+bool RexSwitchPausedThreadPC(pthread_t thread, uint64_t* pc) {
+  RexSwitchHandle h = RexSwitchHandleFor(thread);
+  if (h == REX_SWITCH_INVALID_HANDLE)
+    return false;
+  ThreadContext context{};
+  if (R_FAILED(svcGetThreadContext3(&context, h)))
+    return false;
+  *pc = context.pc.x;
+  return true;
+}
+
+int64_t RexSwitchCurrentThreadCpuMs(void) {
+  /* Id 0 is the time of the calling thread and sub-id -1 adds up all the cores. */
+  uint64_t ticks = 0;
+  if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, UINT64_MAX)))
+    return 0;
+  return static_cast<int64_t>(armTicksToNs(ticks) / 1000000);
 }
 
 /* --- priority of the current thread ------------------------------------ */

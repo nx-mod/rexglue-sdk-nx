@@ -190,6 +190,11 @@ REX_API void CloseFileMappingHandle(FileMappingHandle handle, const std::filesys
 REX_API void* MapFileView(FileMappingHandle handle, void* base_address, size_t length,
                           PageAccess access, size_t file_offset);
 
+#if REX_PLATFORM_SWITCH
+/** Returns the address Horizon gave the window of a shared memory object, or null. */
+REX_API void* GetFileMappingBase(FileMappingHandle handle);
+#endif
+
 /** Unmaps a view MapFileView returned. */
 REX_API bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length);
 
