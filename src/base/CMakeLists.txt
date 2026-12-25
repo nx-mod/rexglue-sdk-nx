@@ -1,4 +1,4 @@
-add_library(rexbase SHARED)
+add_library(rexbase ${REXGLUE_LIBRARY_TYPE})
 
 # Each group below names the target it moves to when the library splits.
 

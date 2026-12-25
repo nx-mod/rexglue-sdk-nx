@@ -11,7 +11,7 @@ add_library(
   keystroke.cpp
   merge.cpp
 )
-add_library(rexhid SHARED module_entry.cpp $<TARGET_OBJECTS:rexhid-objects>)
+add_library(rexhid ${REXGLUE_LIBRARY_TYPE} module_entry.cpp $<TARGET_OBJECTS:rexhid-objects>)
 add_library(rex::hid ALIAS rexhid)
 rex_target_headers(rexhid DIRS hid)
 rexglue_link_host_allocator(rexhid)

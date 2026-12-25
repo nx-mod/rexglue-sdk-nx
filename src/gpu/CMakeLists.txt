@@ -1,4 +1,4 @@
-add_library(rexgpu SHARED graphics_module.cpp graphics_system.cpp present_thread.cpp)
+add_library(rexgpu ${REXGLUE_LIBRARY_TYPE} graphics_module.cpp graphics_system.cpp present_thread.cpp)
 set(REX_GPU_SCOPE PUBLIC)
 add_library(rex::gpu ALIAS rexgpu)
 rex_target_headers(rexgpu DIRS gpu)

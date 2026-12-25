@@ -24,6 +24,32 @@
 
 namespace rex {
 
+#if REX_STATIC_MODULES
+namespace detail {
+
+namespace {
+/** Set before any constructor runs, so the order of the constructors does not matter. */
+constinit const StaticModule* g_static_modules = nullptr;
+}  // namespace
+
+StaticModule::StaticModule(NameFn get_name, CreateInterfaceFn create,
+                           EnumerateInterfacesFn enumerate)
+    : get_name(get_name), create(create), enumerate(enumerate), next(g_static_modules) {
+  g_static_modules = this;
+}
+
+const StaticModule* FindStaticModule(std::string_view name) {
+  for (const StaticModule* module = g_static_modules; module; module = module->next) {
+    if (module->get_name() == name) {
+      return module;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace detail
+#endif
+
 namespace {
 
 /** The build of the SDK this host was compiled from. */
@@ -947,10 +973,23 @@ void ModuleGroup::Observe(std::function<void(IModule&, bool)> observer) {
 
 Result<void> ModuleGroup::Load(std::string_view module_name) {
   if (std::ranges::any_of(state_->entries, [&](const std::unique_ptr<Entry>& entry) {
-        return static_cast<bool>(entry->library) && entry->label == module_name;
+        return entry->create != nullptr && entry->label == module_name;
       })) {
     return Ok();
   }
+#if REX_STATIC_MODULES
+  const detail::StaticModule* linked = detail::FindStaticModule(module_name);
+  if (!linked) {
+    return Err(ErrorCategory::kModule,
+               std::format("module '{}' is not linked into the program", module_name));
+  }
+  const std::filesystem::path file = "(program)";
+  auto entry = std::make_unique<Entry>();
+  entry->label = std::string(module_name);
+  entry->build = kHostBuild;
+  const CreateInterfaceFn create = linked->create;
+  const EnumerateInterfacesFn enumerate = linked->enumerate;
+#else
   std::vector<std::filesystem::path> folders;
   const std::filesystem::path file =
       detail::FindLibraryFile(detail::ModuleFileName(module_name), folders);
@@ -985,6 +1024,7 @@ Result<void> ModuleGroup::Load(std::string_view module_name) {
                                create ? kEnumerateInterfacesSymbol : kCreateInterfaceSymbol),
                    entry.get()));
   }
+#endif
   std::vector<InterfaceType> types(enumerate(nullptr, 0));
   enumerate(types.data(), static_cast<u32>(types.size()));
   const bool serves_module = std::ranges::any_of(types, [](const InterfaceType& type) {

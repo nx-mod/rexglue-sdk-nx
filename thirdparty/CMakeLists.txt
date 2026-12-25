@@ -42,10 +42,12 @@ set(REQUIRED_SUBMODULES
     xxHash
     spdlog
     imgui
-    sdl3
 )
 
-list(APPEND REQUIRED_SUBMODULES glslang)
+# SDL and glslang serve the desktop drivers only.
+if (NOT REXGLUE_TOOLS_ONLY AND NOT REXGLUE_PLATFORM_SWITCH)
+  list(APPEND REQUIRED_SUBMODULES sdl3 glslang)
+endif ()
 
 if (REXGLUE_ENABLE_TRACY)
   list(APPEND REQUIRED_SUBMODULES tracy)
@@ -182,6 +184,7 @@ target_compile_options(disasm PRIVATE -w)
 # Vulkan dependencies (only when Vulkan backend is enabled)
 #=============================================================================
 
+if (NOT REXGLUE_TOOLS_ONLY AND NOT REXGLUE_PLATFORM_SWITCH)
 # The Vulkan headers and VMA are submodules, so every machine and NRI build with the same ones. The
 # loader and MoltenVK stay runtime loaded; no Vulkan implementation is linked into rexglue itself.
 add_library(rex-vulkan-headers INTERFACE)
@@ -323,6 +326,7 @@ rexglue_set_folder_recursive(${CMAKE_CURRENT_SOURCE_DIR}/glslang "thirdparty/gls
 if (NOT TARGET glslang::SPIRV)
   add_library(glslang::SPIRV ALIAS SPIRV)
 endif ()
+endif () # desktop drivers
 
 #=============================================================================
 # Catch2 - Test framework (only when tests are enabled, not part of SDK install)

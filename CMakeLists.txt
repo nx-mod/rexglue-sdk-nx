@@ -52,6 +52,22 @@ option(REXGLUE_ENABLE_TRACY "Enable Tracy profiler integration" ON)
 option(REXGLUE_ENABLE_PERF_COUNTERS "Enable lightweight perf counter registry and overlay" ON)
 option(REXGLUE_VERIFY_HEADERS "Create the CMake targets that compile each public header alone" OFF)
 
+option(REXGLUE_TOOLS_ONLY "Build the recompiler and what it needs, no graphics, audio or input" OFF)
+option(REXGLUE_PLATFORM_SWITCH
+       "Build for Nintendo Switch (devkitA64 and libnx, set by the toolchain file)" OFF
+)
+
+# A Switch program is one file with no dynamic loader, so the SDK libraries are static there and
+# the modules register themselves (REX_DECLARE_MODULE in rex/module.h).
+if (REXGLUE_PLATFORM_SWITCH)
+  set(REXGLUE_LIBRARY_TYPE STATIC)
+  add_compile_definitions(REX_STATIC_MODULES=1)
+  set(REXGLUE_ENABLE_TRACY OFF)
+  set(REXGLUE_ENABLE_PERF_COUNTERS OFF)
+else ()
+  set(REXGLUE_LIBRARY_TYPE SHARED)
+endif ()
+
 if (WIN32)
   set(REXGLUE_GPU_D3D12 ON)
 else ()
@@ -104,8 +120,12 @@ elseif (APPLE)
   set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 endif ()
 
-# Enforce a Clang toolchain (LLVM Clang or Apple's Clang)
-if (NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$")
+# Enforce a Clang toolchain (LLVM Clang or Apple's Clang). devkitA64 has only GCC.
+if (REXGLUE_PLATFORM_SWITCH)
+  if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    message(FATAL_ERROR "The Nintendo Switch build uses the GCC of devkitA64 (toolchain file)")
+  endif ()
+elseif (NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$")
   message(FATAL_ERROR "ReXGlue requires the Clang compiler (LLVM Clang or AppleClang). "
                       "Please set CMAKE_CXX_COMPILER to clang++"
   )
@@ -116,7 +136,11 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     set(_min_clang 22)
     set(_min_clang_system " on Windows")
   else ()
-    set(_min_clang 20)
+    if (REXGLUE_TOOLS_ONLY)
+      set(_min_clang 19)
+    else ()
+      set(_min_clang 20)
+    endif ()
     set(_min_clang_system "")
   endif ()
   if (CMAKE_CXX_COMPILER_VERSION VERSION_LESS "${_min_clang}.0")
@@ -161,7 +185,8 @@ endif ()
 # Global compile options
 add_compile_options(
   -fno-strict-aliasing
-  -ffp-model=strict
+  # GCC has no -ffp-model. -ffp-contract=off stops the fused multiply-adds that differ from PPC.
+  $<IF:$<CXX_COMPILER_ID:GNU>,-ffp-contract=off,-ffp-model=strict>
   $<$<CONFIG:DEBUG>:-g>
   $<$<CONFIG:DEBUG>:-O0>
   $<$<CONFIG:RELEASE>:-O3>
@@ -184,7 +209,11 @@ if (APPLE AND CMAKE_OSX_ARCHITECTURES)
   list(GET CMAKE_OSX_ARCHITECTURES 0 REX_TARGET_PROCESSOR)
 endif ()
 
-if (WIN32)
+if (REXGLUE_PLATFORM_SWITCH)
+  # CMAKE_SYSTEM_NAME is Generic, so neither WIN32 nor UNIX is set.
+  set(REX_PLATFORM "switch-arm64")
+  include_directories(BEFORE SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/switch_compat)
+elseif (WIN32)
   if (REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
     set(REX_PLATFORM "win-amd64")
   elseif (REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
@@ -306,26 +335,40 @@ if (REXGLUE_ENABLE_TSAN)
 endif ()
 
 # Enable warnings after thirdparty
-add_compile_options(
-  -Wall -Wextra -Wshadow -Wshadow-field -Wshadow-field-in-constructor-modified -Werror
-)
+if (REXGLUE_PLATFORM_SWITCH)
+  add_compile_options(-Wall -Wno-psabi)
+else ()
+  add_compile_options(
+    -Wall -Wextra -Wshadow -Wshadow-field -Wshadow-field-in-constructor-modified -Werror
+  )
+endif ()
 
 add_subdirectory(src/base)
 add_subdirectory(src/xenos)
 add_subdirectory(src/ppc)
 add_subdirectory(src/filesystem)
-add_subdirectory(src/gpu)
-add_subdirectory(src/gpu/xenos)
-add_subdirectory(src/apu)
-add_subdirectory(src/hid)
-add_subdirectory(src/ui)
+if (NOT REXGLUE_TOOLS_ONLY)
+  add_subdirectory(src/gpu)
+  add_subdirectory(src/gpu/xenos)
+  add_subdirectory(src/apu)
+  add_subdirectory(src/hid)
+  add_subdirectory(src/ui)
+endif ()
 add_subdirectory(src/kernel)
-add_subdirectory(src/xam)
-add_subdirectory(src/xbdm)
+if (NOT REXGLUE_TOOLS_ONLY)
+  add_subdirectory(src/xam)
+  add_subdirectory(src/xbdm)
+endif ()
 add_subdirectory(src/app)
-add_subdirectory(src/codegen)
-add_subdirectory(src/rexglue)
+if (NOT REXGLUE_PLATFORM_SWITCH)
+  # The recompiler runs on the computer that builds the game.
+  add_subdirectory(src/codegen)
+  add_subdirectory(src/rexglue)
+endif ()
 rexglue_group_object_libraries()
+if (REXGLUE_TOOLS_ONLY)
+  return()
+endif ()
 include(cmake/rexglue_sdk.cmake)
 
 # Add tests subdirectory if tests are enabled. EXCLUDE_FROM_ALL keeps the test targets out of the
@@ -335,7 +378,9 @@ if (REXGLUE_BUILD_TESTS)
   add_subdirectory(tests EXCLUDE_FROM_ALL)
 endif ()
 
-include(cmake/rexglue_link_audit.cmake)
+if (NOT REXGLUE_PLATFORM_SWITCH)
+  include(cmake/rexglue_link_audit.cmake)
+endif ()
 include(cmake/rexglue_third_party.cmake)
 
 # Print configuration summary

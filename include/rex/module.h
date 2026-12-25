@@ -464,6 +464,26 @@ inline u32 EnumerateModuleInterfaces(const IModule& module, InterfaceType* out, 
   return count;
 }
 
+#if REX_STATIC_MODULES
+/**
+ * A module linked into the program (REXGLUE_STATIC_MODULES). REX_DECLARE_MODULE defines one with
+ * static storage duration, and its constructor adds it to the list FindStaticModule searches.
+ */
+struct REX_API StaticModule {
+  using NameFn = std::string_view (*)();
+
+  StaticModule(NameFn get_name, CreateInterfaceFn create, EnumerateInterfacesFn enumerate);
+
+  NameFn get_name;
+  CreateInterfaceFn create;
+  EnumerateInterfacesFn enumerate;
+  const StaticModule* next;
+};
+
+/** Returns the linked module of that name, or null. */
+REX_API const StaticModule* FindStaticModule(std::string_view name);
+#endif
+
 }  // namespace detail
 }  // namespace rex
 
@@ -610,6 +630,26 @@ inline u32 EnumerateModuleInterfaces(const IModule& module, InterfaceType* out, 
  * @param ModuleClass A class deriving from IModule, with a default constructor. One instance exists
  * as long as the library.
  */
+#if REX_STATIC_MODULES
+// One program holds every module, so the three functions get internal linkage and the module adds
+// itself to the list ModuleGroup::Load searches by name.
+#define REX_DECLARE_MODULE(ModuleClass)                                                           \
+  namespace {                                                                                     \
+  ModuleClass& ReXModuleInstance() {                                                              \
+    static ModuleClass instance;                                                                  \
+    return instance;                                                                              \
+  }                                                                                               \
+  ::rex::IInterface* ReXCreateInterface(const char* name, ::rex::u32 version) {                   \
+    return ::rex::detail::CreateModuleInterface<ModuleClass>(ReXModuleInstance(), name, version); \
+  }                                                                                               \
+  ::rex::u32 ReXEnumerateInterfaces(::rex::InterfaceType* out, ::rex::u32 capacity) {             \
+    return ::rex::detail::EnumerateModuleInterfaces(ReXModuleInstance(), out, capacity);          \
+  }                                                                                               \
+  ::std::string_view ReXModuleName() { return ReXModuleInstance().GetName(); }                    \
+  const ::rex::detail::StaticModule kReXStaticModule{&ReXModuleName, &ReXCreateInterface,         \
+                                                     &ReXEnumerateInterfaces};                    \
+  }
+#else
 #define REX_DECLARE_MODULE(ModuleClass)                                                           \
   namespace {                                                                                     \
   using ReXModuleType = ModuleClass;                                                              \
@@ -629,3 +669,4 @@ inline u32 EnumerateModuleInterfaces(const IModule& module, InterfaceType* out, 
                                                                  ::rex::u32 capacity) {           \
     return ::rex::detail::EnumerateModuleInterfaces(ReXModuleInstance(), out, capacity);          \
   }
+#endif
