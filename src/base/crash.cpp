@@ -159,7 +159,7 @@ std::string TypeName(const std::type_info& type) {
 void DescribeAddress(u64 address) {
   if (const CrashAddressDescriber describer = g_describer.load(std::memory_order_acquire)) {
     char text[kDescriberTextSize];
-    const u32 length = describer(address, text);
+    const u32 length = describer(address, std::span<char>(text));
     if (length) {
       Line("{}", std::string_view(text, std::min<size_t>(length, sizeof(text))));
     }
