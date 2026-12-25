@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include <rex/graphics/xenos.h>
+#include <rex/xenos/register.h>
 
 #include <xxhash.h>
 
@@ -95,7 +95,7 @@ struct TrabajoCopia {
   const uint8_t* origen = nullptr;
   uint8_t* destino = nullptr;
   uint32_t palabras = 0;
-  rex::graphics::xenos::Endian orden = rex::graphics::xenos::Endian::kNone;
+  rex::xenos::Endian orden = rex::xenos::Endian::kNone;
 };
 
 inline void CopiarVertices(const TrabajoCopia& t) {
@@ -105,8 +105,8 @@ inline void CopiarVertices(const TrabajoCopia& t) {
   const uint8_t* const origen = t.origen;
   uint8_t* const destino = t.destino;
   const uint32_t palabras = t.palabras;
-  const rex::graphics::xenos::Endian orden = t.orden;
-  if (orden == rex::graphics::xenos::Endian::k8in32) {
+  const rex::xenos::Endian orden = t.orden;
+  if (orden == rex::xenos::Endian::k8in32) {
     for (uint32_t i = 0; i < palabras; ++i) {
       uint32_t v;
       std::memcpy(&v, origen + size_t(i) * 4, 4);
@@ -117,7 +117,7 @@ inline void CopiarVertices(const TrabajoCopia& t) {
     for (uint32_t i = 0; i < palabras; ++i) {
       uint32_t v;
       std::memcpy(&v, origen + size_t(i) * 4, 4);
-      v = rex::graphics::xenos::GpuSwap(v, orden);
+      v = rex::xenos::GPUSwap(v, orden);
       std::memcpy(destino + size_t(i) * 4, &v, 4);
     }
   }
@@ -260,7 +260,7 @@ inline void DesenmosaicarNivel(const uint8_t* origen, uint32_t pitch, uint32_t o
 // inside the loop). Same result as GpuSwap: for 16-bit units only k8in16 changes anything; for 32-bit
 // units, k8in16, k8in32 and k16in32. It only touches complete units, like the plain loop.
 inline void CambiarOrdenBytes(uint8_t* datos, size_t bytes, uint32_t unidad, uint32_t orden) {
-  constexpr uint32_t k8in16 = 1, k8in32 = 2, k16in32 = 3;  // rex::graphics::xenos::Endian
+  constexpr uint32_t k8in16 = 1, k8in32 = 2, k16in32 = 3;  // rex::xenos::Endian
   size_t n = unidad == 2 ? bytes & ~size_t(1) : bytes & ~size_t(3);
   if ((unidad == 2 && orden != k8in16) || (unidad != 2 && unidad != 4) || orden == 0) {
     return;

@@ -11,7 +11,7 @@
 #include <span>
 #include <string>
 
-#include <rex/logging.h>
+#include <rex/x360/deko/log.h>
 
 namespace rex::x360 {
 

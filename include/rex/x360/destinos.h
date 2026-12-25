@@ -10,17 +10,14 @@
 
 #include <rex/x360/peticion.h>
 
-#include <rex/graphics/registers.h>
+#include <rex/xenos/register.h>
 
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
 
-namespace rex::memory {
-class Memory;
-}
-namespace rex::ui {
+namespace rex::gpu {
 class Presenter;
 }
 namespace rex::x360 {
@@ -59,7 +56,7 @@ struct TexturaSwap {
 inline TexturaSwap LeerTexturaSwap(const uint32_t* registros) {
   TexturaSwap t;
   for (uint32_t i = 0; i < 6; ++i) {
-    t.dword[i] = registros[rex::graphics::XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + i];
+    t.dword[i] = registros[uint32_t(rex::xenos::Register::SHADER_CONSTANT_FETCH_00_0) + i];
   }
   return t;
 }
@@ -74,7 +71,7 @@ class DestinosNativos {
 
   // Submits pending work and draws the Swap's texture into the presenter's output. false if that Swap has
   // no resolved texture.
-  virtual bool Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swap, uint32_t ancho,
+  virtual bool Presentar(rex::gpu::Presenter* presentador, const TexturaSwap& swap, uint32_t ancho,
                          uint32_t alto) = 0;
 
   // 256-entry gamma ramp loaded by the game, 10 bits per channel (red, green, blue). Subsequent outputs

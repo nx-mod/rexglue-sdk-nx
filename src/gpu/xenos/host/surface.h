@@ -35,6 +35,7 @@ class Surface : public rex::NonCopyable {
     kTypeIndexWaylandSurface, /**< Preferred over xcb, which needs XWayland there. */
     kTypeIndexXCBWindow,
     kTypeIndexWin32HWND,
+    kTypeIndexNWindow,      /**< The libnx window of the Switch. */
     kTypeIndexCAMetalLayer, /**< Presented via MoltenVK with VK_EXT_metal_surface. */
   };
   /** Bit mask of `TypeIndex` values, 1 bit per surface type. */
@@ -43,6 +44,7 @@ class Surface : public rex::NonCopyable {
     kTypeFlagWaylandSurface = static_cast<TypeFlags>(1) << kTypeIndexWaylandSurface,
     kTypeFlagXCBWindow = static_cast<TypeFlags>(1) << kTypeIndexXCBWindow,
     kTypeFlagWin32HWND = static_cast<TypeFlags>(1) << kTypeIndexWin32HWND,
+    kTypeFlagNWindow = static_cast<TypeFlags>(1) << kTypeIndexNWindow,
     kTypeFlagCAMetalLayer = static_cast<TypeFlags>(1) << kTypeIndexCAMetalLayer,
   };
 

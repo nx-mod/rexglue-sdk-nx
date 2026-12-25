@@ -5,8 +5,7 @@
 
 #include <cstdint>
 
-#include <rex/graphics/registers.h>
-#include <rex/graphics/xenos.h>
+#include <rex/xenos/register.h>
 #include <rex/x360/destinos.h>
 
 namespace rex::x360 {
@@ -14,7 +13,7 @@ namespace rex::x360 {
 // A draw with RB_MODECONTROL in copy mode is a resolve (and/or a clear), not geometry.
 inline bool EsCopia(const uint32_t* registros) {
   namespace g = rex::graphics;
-  return (registros[g::XE_GPU_REG_RB_MODECONTROL] & 0x7u) == uint32_t(rex::graphics::xenos::EdramMode::kCopy);
+  return (registros[g::XE_GPU_REG_RB_MODECONTROL] & 0x7u) == uint32_t(rex::xenos::EDRAMMode::kCopy);
 }
 
 // The registers a resolve/clear needs, read from the mirror (matches the emulated path, vulkan command_processor).

@@ -177,7 +177,44 @@ target_compile_definitions(rexgpu-xenos-null PRIVATE REX_GPU_XENOS_STATIC)
 target_link_libraries(rexgpu-xenos-null PRIVATE rexgpu-xenos-base)
 
 if (REXGLUE_PLATFORM_SWITCH)
-  return() # the title brings the deko3d driver
+  # The title brings the driver. This is the renderer it draws with, on deko3d.
+  foreach (source SPIRV-Cross/spirv_glsl.cpp uam/uam_api.h)
+    if (NOT EXISTS "${REXGLUE_ROOT}/thirdparty/${source}")
+      message(FATAL_ERROR "Missing thirdparty/${source}: run python3 tools/switch_setup.py")
+    endif ()
+  endforeach ()
+  enable_language(C) # uam has C sources
+  add_subdirectory(${REXGLUE_ROOT}/thirdparty/uam ${CMAKE_BINARY_DIR}/uam EXCLUDE_FROM_ALL)
+  set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
+  foreach (part TESTS HLSL MSL CPP REFLECT C_API UTIL)
+    set(SPIRV_CROSS_ENABLE_${part} OFF CACHE BOOL "" FORCE)
+  endforeach ()
+  add_subdirectory(
+    ${REXGLUE_ROOT}/thirdparty/SPIRV-Cross ${CMAKE_BINARY_DIR}/spirv-cross EXCLUDE_FROM_ALL
+  )
+  add_library(
+    rexgpu-xenos-deko3d STATIC
+    ${REXGLUE_ROOT}/src/ui/deko3d/cache_dksh.cpp
+    ${REXGLUE_ROOT}/src/ui/deko3d/compilador.cpp
+    ${REXGLUE_ROOT}/src/ui/deko3d/glsl.cpp
+    ${REXGLUE_ROOT}/src/ui/deko3d/nucleo.cpp
+    ${REXGLUE_ROOT}/src/ui/deko3d/presentador.cpp
+    ${REXGLUE_ROOT}/src/x360/deko/destinos.cpp
+    ${REXGLUE_ROOT}/src/x360/deko/dibujos.cpp
+    ${REXGLUE_ROOT}/src/x360/deko/geometria.cpp
+    ${REXGLUE_ROOT}/src/x360/deko/settings.cpp
+    ${REXGLUE_ROOT}/src/x360/deko/texturas.cpp
+  )
+  add_library(rex::gpu-xenos-deko3d ALIAS rexgpu-xenos-deko3d)
+  target_include_directories(rexgpu-xenos-deko3d PUBLIC ${REXGLUE_ROOT}/src)
+  target_compile_definitions(rexgpu-xenos-deko3d PUBLIC REX_GPU_XENOS_STATIC)
+  target_link_libraries(
+    rexgpu-xenos-deko3d
+    PUBLIC rexgpu-xenos-base xxHash::xxhash
+    PRIVATE uamlib spirv-cross-glsl spirv-cross-core
+  )
+  return()
 endif ()
 
 rexgpu_xenos_library(

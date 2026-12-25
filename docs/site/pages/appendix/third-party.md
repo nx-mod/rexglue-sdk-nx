@@ -28,6 +28,8 @@ The license file of a part is in its folder under `thirdparty`. Where the Licens
 | inja | submodule | [pantor/inja](https://github.com/pantor/inja) v3.5.0 | MIT | `rexglue` tool | attribution |
 | nlohmann-json | inside inja | [nlohmann/json](https://github.com/nlohmann/json) 3.11.3 | MIT | `rexglue` tool | attribution |
 | tracy | submodule | [wolfpld/tracy](https://github.com/wolfpld/tracy) v0.13.1 | BSD-3-Clause | `TracyClient` when `REXGLUE_ENABLE_TRACY` is on | attribution |
+| SPIRV-Cross | fetched by `tools/switch_setup.py` | [KhronosGroup/SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) `f11ba9f` | Apache-2.0 | `rexgpu-xenos-deko3d` on the Switch | attribution |
+| uam | fetched by `tools/switch_setup.py` | [centollOS/SwitchWakerHD](https://github.com/centollOS/SwitchWakerHD) `2d147aa` | Zlib, MIT (Mesa) | `rexgpu-xenos-deko3d` on the Switch | attribution |
 | excrypt | submodule | [emoose/ExCrypt](https://github.com/emoose/ExCrypt) `0880945` | BSD-3-Clause | `rexfilesystem`, `rexkernel` | attribution |
 | spdlog | submodule | [gabime/spdlog](https://github.com/gabime/spdlog) `79524dd` | MIT | `rexbase` | attribution |
 | tlsf | submodule | [mattconte/tlsf](https://github.com/mattconte/tlsf) `deff9ab` | BSD-3-Clause, text in `docs/licenses` | `rexkernel`, installed library | attribution |

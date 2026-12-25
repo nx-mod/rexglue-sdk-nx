@@ -2,10 +2,8 @@
 
 #include <rex/ui/deko3d/presentador.h>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/logging/api.h>
-#include <rex/ui/surface_switch.h>
+#include <rex/x360/deko/settings.h>
+#include <rex/x360/deko/log.h>
 
 #include <switch.h>
 
@@ -14,15 +12,11 @@
 #include <cstring>
 #include <vector>
 
-REXCVAR_DEFINE_BOOL(deko_zcull, true, "deko3d",
-                    "The GPU's hierarchical depth cull (ZCULL) on the graphics queue. Testing: Halo 3 tests depth "
-                    "GREATER_EQUAL (reversed depth), which a ZCULL set up for LESS would cull wrongly")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::deko3d {
 namespace {
 
-using rex::ui::Presenter;
+using rex::gpu::Presenter;
 
 // ---- Shaders of the presenter and the drawer (GLSL compiled by uam at start, on the compile worker)
 
@@ -119,10 +113,10 @@ DkSamplerDescriptor DescriptorSampler(DkFilter filtro, DkWrapMode envoltura) {
 }
 
 // The UI drawers paint the swapchain image the presenter has just painted the guest output into.
-class ContextoUIDeko3d final : public rex::ui::UIDrawContext {
+class ContextoUIDeko3d final : public rex::gpu::OverlayDrawContext {
  public:
   ContextoUIDeko3d(Presenter& presentador, uint32_t ancho, uint32_t alto, DkImage& destino)
-      : UIDrawContext(presentador, ancho, alto), destino(destino) {}
+      : OverlayDrawContext(&presentador, ancho, alto), destino(destino) {}
   DkImage& destino;
 };
 
@@ -130,11 +124,11 @@ class ContextoUIDeko3d final : public rex::ui::UIDrawContext {
 
 class PresentadorDeko3d final : public Presenter {
  public:
-  PresentadorDeko3d(ProveedorDeko3d& proveedor, HostGpuLossCallback perdida)
-      : Presenter(perdida), proveedor_(proveedor) {}
+  PresentadorDeko3d(ProveedorDeko3d& proveedor, HostGPULossCallback perdida,
+                    const rex::gpu::XenosGraphicsDriverBase& driver)
+      : Presenter(std::move(perdida), driver), proveedor_(proveedor) {}
 
   ~PresentadorDeko3d() override {
-    ShutdownPaintThread();  // its thread calls PaintAndPresentImpl (presenter.h)
     {
       std::lock_guard<std::mutex> cerrojo(captura_candado_);
       captura_.Destruir();
@@ -171,13 +165,13 @@ class PresentadorDeko3d final : public Presenter {
     return InitializeCommonSurfaceIndependent();
   }
 
-  rex::ui::Surface::TypeFlags GetSupportedSurfaceTypes() const override {
-    return rex::ui::Surface::kTypeFlag_ViNWindow;
+  rex::gpu::Surface::TypeFlags GetSupportedSurfaceTypes() const override {
+    return rex::gpu::Surface::kTypeFlagNWindow;
   }
 
   // The PNG captures (nfsmw_captura_cada_s): the latest guest output, copied to CPU memory with its own command
   // buffer (any thread may call this, Presenter's contract) and turned from RGB10A2 into R8 G8 B8 X8.
-  bool CaptureGuestOutput(rex::ui::RawImage& image_out) override {
+  bool Capturar(ImagenCapturada& image_out) {
     std::lock_guard<std::mutex> cerrojo(captura_candado_);
     uint32_t indice;
     GuestOutputProperties propiedades;
@@ -224,11 +218,10 @@ class PresentadorDeko3d final : public Presenter {
     consumidor.unlock();
     dkMemBlockFlushCpuCache(captura_bloque_, 0, bytes);  // and before the CPU reads it
     const uint32_t* texeles = static_cast<const uint32_t*>(dkMemBlockGetCpuAddr(captura_bloque_));
-    image_out.width = ancho;
-    image_out.height = alto;
-    image_out.stride = size_t(ancho) * 4;
-    image_out.data.resize(size_t(bytes));
-    uint8_t* salida = image_out.data.data();
+    image_out.ancho = ancho;
+    image_out.alto = alto;
+    image_out.datos.resize(size_t(bytes));
+    uint8_t* salida = image_out.datos.data();
     for (uint32_t i = 0; i < ancho * alto; ++i) {
       const uint32_t t = texeles[i];
       salida[i * 4 + 0] = uint8_t(((t & 0x3FF) * 255 + 511) / 1023);
@@ -241,28 +234,28 @@ class PresentadorDeko3d final : public Presenter {
 
  protected:
   SurfacePaintConnectResult ConnectOrReconnectPaintingToSurfaceFromUIThread(
-      rex::ui::Surface& superficie, uint32_t ancho, uint32_t alto, bool was_paintable,
+      rex::gpu::Surface& superficie, uint32_t ancho, uint32_t alto, bool was_paintable,
       bool& is_vsync_implicit_out) override {
     (void)was_paintable;
     is_vsync_implicit_out = false;  // swap interval 0, as the Vulkan path's IMMEDIATE
-    if (superficie.GetType() != rex::ui::Surface::kTypeIndex_ViNWindow) {
+    if (superficie.GetType() != rex::gpu::Surface::kTypeIndexNWindow) {
       return SurfacePaintConnectResult::kFailureSurfaceUnusable;
     }
-    NWindow* ventana = static_cast<rex::ui::ViNWindowSurface&>(superficie).window();
+    NWindow* ventana = static_cast<NWindow*>(static_cast<rex::gpu::NativeSurface&>(superficie).GetWindow().window);
     if (cadena_.creada() && ventana == ventana_ && ancho == cadena_.ancho() && alto == cadena_.alto()) {
       return SurfacePaintConnectResult::kSuccessUnchanged;
     }
     cadena_.Destruir();
     ventana_ = ventana;
     cadena_.Crear(proveedor_.dispositivo(), ancho, alto, 0, ventana);
-    REXLOG_INFO("[deko3d] presentador: cadena de {}x{} en la ventana del sistema", ancho, alto);
+    REXLOG_CAT_INFO(rex::log::deko, "[deko3d] presentador: cadena de {}x{} en la ventana del sistema", ancho, alto);
     return SurfacePaintConnectResult::kSuccess;
   }
 
-  void DisconnectPaintingFromSurfaceFromUIThreadImpl() override { cadena_.Destruir(); }
+  void DriverDisconnectPaintingFromSurface() override { cadena_.Destruir(); }
 
-  bool RefreshGuestOutputImpl(uint32_t mailbox_index, uint32_t ancho, uint32_t alto,
-                              std::function<bool(GuestOutputRefreshContext& context)> refresher,
+  bool DriverRefreshGuestOutput(uint32_t mailbox_index, uint32_t ancho, uint32_t alto,
+                              rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher,
                               bool& is_8bpc_out_ref) override {
     ImagenSalida& s = salidas_[mailbox_index];
     if (!s.memoria || s.ancho != ancho || s.alto != alto) {
@@ -295,7 +288,7 @@ class PresentadorDeko3d final : public Presenter {
     return refresher(contexto);
   }
 
-  PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override {
+  PaintResult DriverPaintAndPresent(bool execute_ui_drawers) override {
     if (!cadena_.creada()) {
       return PaintResult::kNotPresentedConnectionOutdated;
     }
@@ -323,7 +316,7 @@ class PresentadorDeko3d final : public Presenter {
       ImagenSalida& s = salidas_[indice];
       const GuestOutputPaintFlow flujo =
           GetGuestOutputPaintFlow(propiedades, ancho, alto, 16384, 16384, configuracion);
-      if (flujo.effect_count && s.memoria) {
+      if (flujo.has_effect && s.memoria) {
         uint32_t invalidar = DkInvalidateFlags_Image;
         if (s.version_descriptor != s.version) {
           DkImageView v;
@@ -336,7 +329,7 @@ class PresentadorDeko3d final : public Presenter {
         }
         // The ring thread's writes into the image end before it is sampled (the GPU overlaps submissions)
         dkCmdBufBarrier(c, DkBarrier_Fragments, invalidar);
-        const auto [salida_ancho, salida_alto] = flujo.effect_output_sizes[flujo.effect_count - 1];
+        const auto [salida_ancho, salida_alto] = flujo.effect_output_size;
         const float x0 = float(flujo.output_x) / float(ancho) * 2 - 1;
         const float x1 = float(flujo.output_x + int32_t(salida_ancho)) / float(ancho) * 2 - 1;
         const float y0 = 1 - float(flujo.output_y) / float(alto) * 2;
@@ -363,7 +356,7 @@ class PresentadorDeko3d final : public Presenter {
 
     if (execute_ui_drawers) {
       ContextoUIDeko3d contexto(*this, ancho, alto, cadena_.Imagen(imagen));
-      ExecuteUIDrawersFromUIThread(contexto);
+      ExecuteOverlayLayersFromUIThread(contexto);
     }
     cadena_.Presentar(imagen);
     return PaintResult::kPresented;
@@ -398,10 +391,10 @@ class PresentadorDeko3d final : public Presenter {
 
 class DibujanteDeko3d;
 
-class TexturaDeko3d final : public rex::ui::ImmediateTexture {
+class TexturaDeko3d final : public rex::gpu::OverlayTexture {
  public:
   TexturaDeko3d(DibujanteDeko3d& dueno, uint32_t ancho, uint32_t alto)
-      : ImmediateTexture(ancho, alto), dueno(dueno) {}
+      : OverlayTexture(ancho, alto), dueno(dueno) {}
   ~TexturaDeko3d() override;
   DibujanteDeko3d& dueno;
   uint32_t ranura = 0;   // image descriptor
@@ -410,7 +403,7 @@ class TexturaDeko3d final : public rex::ui::ImmediateTexture {
   DkImage imagen{};
 };
 
-class DibujanteDeko3d final : public rex::ui::ImmediateDrawer {
+class DibujanteDeko3d final : public rex::gpu::OverlayDrawer {
  public:
   // Samplers 0-3: nearest/linear x clamp/repeat. Image descriptor 0: a white texel for draws without a texture.
   static constexpr uint32_t kTexturas = 256;
@@ -450,24 +443,25 @@ class DibujanteDeko3d final : public rex::ui::ImmediateDrawer {
     return true;
   }
 
-  std::unique_ptr<rex::ui::ImmediateTexture> CreateTexture(uint32_t ancho, uint32_t alto,
-                                                           rex::ui::ImmediateTextureFilter filtro, bool repetida,
-                                                           const uint8_t* datos) override {
+  rex::Result<std::unique_ptr<rex::gpu::OverlayTexture>> CreateTexture(uint32_t ancho, uint32_t alto,
+                                                                       rex::gpu::OverlayTextureFilter filtro,
+                                                                       bool repetida,
+                                                                       std::span<const uint8_t> datos) override {
     if (libres_.empty() || !ancho || !alto) {
-      REXLOG_ERROR("[deko3d] dibujante: no quedan descriptores para una textura de {}x{}", ancho, alto);
-      return nullptr;
+      REXLOG_CAT_ERROR(rex::log::deko, "[deko3d] dibujante: no quedan descriptores para una textura de {}x{}", ancho, alto);
+      return std::unexpected(rex::Error{rex::ErrorCategory::kRuntime, "no texture descriptors left"});
     }
     auto t = std::make_unique<TexturaDeko3d>(*this, ancho, alto);
     t->ranura = libres_.back();
     libres_.pop_back();
-    t->sampler = (filtro == rex::ui::ImmediateTextureFilter::kLinear ? 1 : 0) + (repetida ? 2 : 0);
+    t->sampler = (filtro == rex::gpu::OverlayTextureFilter::kLinear ? 1 : 0) + (repetida ? 2 : 0);
     // In the middle of a frame (ImGui uploads its font on the first draw) the copy goes into that frame's
     // commands, before its draws; otherwise in a work of its own.
     const bool propia = !nucleo_.TrabajoAbierto();
     if (propia) {
       nucleo_.EmpezarTrabajo(++trabajo_);
     }
-    Subir(*t, t->ranura, ancho, alto, datos);
+    Subir(*t, t->ranura, ancho, alto, datos.data());
     if (propia) {
       nucleo_.TerminarTrabajo();
     }
@@ -481,8 +475,8 @@ class DibujanteDeko3d final : public rex::ui::ImmediateDrawer {
     libres_.push_back(t.ranura);  // reused by a later texture: its descriptor is written in a later work
   }
 
-  void Begin(rex::ui::UIDrawContext& contexto, float ancho_espacio, float alto_espacio) override {
-    ImmediateDrawer::Begin(contexto, ancho_espacio, alto_espacio);
+  void Begin(rex::gpu::OverlayDrawContext& contexto, float ancho_espacio, float alto_espacio) override {
+    OverlayDrawer::Begin(contexto, ancho_espacio, alto_espacio);
     auto& c = static_cast<ContextoUIDeko3d&>(contexto);
     nucleo_.EmpezarTrabajo(++trabajo_);
     DkCmdBuf cmd = nucleo_.comandos();
@@ -491,15 +485,15 @@ class DibujanteDeko3d final : public rex::ui::ImmediateDrawer {
     DkImageView vista;
     dkImageViewDefaults(&vista, &c.destino);
     dkCmdBufBindRenderTarget(cmd, &vista, nullptr);
-    Encuadre(cmd, c.render_target_width(), c.render_target_height());
+    Encuadre(cmd, c.GetRenderTargetWidth(), c.GetRenderTargetHeight());
     EstadoSinProfundidad(cmd, true);
     const DkShader* par[] = {&vs_, &fs_};
     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, par, 2);
     const DkVtxAttribState atributos[3] = {
-        {0, 0, offsetof(rex::ui::ImmediateVertex, x), DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0},
-        {0, 0, offsetof(rex::ui::ImmediateVertex, u), DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0},
-        {0, 0, offsetof(rex::ui::ImmediateVertex, color), DkVtxAttribSize_4x8, DkVtxAttribType_Unorm, 0}};
-    const DkVtxBufferState bufer = {sizeof(rex::ui::ImmediateVertex), 0};
+        {0, 0, offsetof(rex::gpu::OverlayVertex, x), DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0},
+        {0, 0, offsetof(rex::gpu::OverlayVertex, u), DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0},
+        {0, 0, offsetof(rex::gpu::OverlayVertex, color), DkVtxAttribSize_4x8, DkVtxAttribType_Unorm, 0}};
+    const DkVtxBufferState bufer = {sizeof(rex::gpu::OverlayVertex), 0};
     dkCmdBufBindVtxAttribState(cmd, atributos, 3);
     dkCmdBufBindVtxBufferState(cmd, &bufer, 1);
     // From the coordinate space (y down) to clip space (y up)
@@ -511,27 +505,27 @@ class DibujanteDeko3d final : public rex::ui::ImmediateDrawer {
     }
   }
 
-  void BeginDrawBatch(const rex::ui::ImmediateDrawBatch& lote) override {
+  void BeginBatch(const rex::gpu::OverlayBatch& lote) override {
     lote_valido_ = false;
-    con_indices_ = lote.indices && lote.index_count > 0;
-    const uint32_t bytes_v = uint32_t(lote.vertex_count) * sizeof(rex::ui::ImmediateVertex);
-    const uint32_t bytes_i = con_indices_ ? uint32_t(lote.index_count) * sizeof(uint16_t) : 0;
+    con_indices_ = !lote.indices.empty();
+    const uint32_t bytes_v = uint32_t(lote.vertices.size()) * sizeof(rex::gpu::OverlayVertex);
+    const uint32_t bytes_i = con_indices_ ? uint32_t(lote.indices.size()) * sizeof(uint16_t) : 0;
     const Subida v = nucleo_.Reservar(bytes_v, 16);
     const Subida i = bytes_i ? nucleo_.Reservar(bytes_i, 16) : Subida{};
     if (!v || (bytes_i && !i)) {
       return;
     }
-    std::memcpy(v.cpu, lote.vertices, bytes_v);
+    std::memcpy(v.cpu, lote.vertices.data(), bytes_v);
     dkCmdBufBindVtxBuffer(nucleo_.comandos(), 0, v.gpu, bytes_v);
     if (bytes_i) {
-      std::memcpy(i.cpu, lote.indices, bytes_i);
+      std::memcpy(i.cpu, lote.indices.data(), bytes_i);
       dkCmdBufBindIdxBuffer(nucleo_.comandos(), DkIdxFormat_Uint16, i.gpu);
     }
     lote_valido_ = true;
   }
 
-  void Draw(const rex::ui::ImmediateDraw& dibujo) override {
-    if (!lote_valido_ || dibujo.count <= 0) {
+  void Draw(const rex::gpu::OverlayDraw& dibujo) override {
+    if (!lote_valido_ || !dibujo.count) {
       return;
     }
     uint32_t x, y, w, h;
@@ -545,7 +539,7 @@ class DibujanteDeko3d final : public rex::ui::ImmediateDrawer {
     const DkResHandle handle = t ? dkMakeTextureHandle(t->ranura, t->sampler) : dkMakeTextureHandle(0, 0);
     dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, &handle, 1);
     const DkPrimitive primitiva =
-        dibujo.primitive_type == rex::ui::ImmediatePrimitiveType::kLines ? DkPrimitive_Lines : DkPrimitive_Triangles;
+        dibujo.primitive == rex::gpu::OverlayPrimitive::kLines ? DkPrimitive_Lines : DkPrimitive_Triangles;
     if (con_indices_) {
       dkCmdBufDrawIndexed(cmd, primitiva, uint32_t(dibujo.count), 1, uint32_t(dibujo.index_offset),
                           dibujo.base_vertex, 0);
@@ -554,11 +548,11 @@ class DibujanteDeko3d final : public rex::ui::ImmediateDrawer {
     }
   }
 
-  void EndDrawBatch() override { lote_valido_ = false; }
+  void EndBatch() override { lote_valido_ = false; }
 
   void End() override {
     nucleo_.TerminarTrabajo();
-    ImmediateDrawer::End();
+    OverlayDrawer::End();
   }
 
  private:
@@ -613,13 +607,18 @@ TexturaDeko3d::~TexturaDeko3d() {
 
 }  // namespace
 
+bool CapturarSalida(rex::gpu::Presenter& presentador, ImagenCapturada& imagen) {
+  // Every presenter of this process comes from ProveedorDeko3d::CreatePresenter.
+  return static_cast<PresentadorDeko3d&>(presentador).Capturar(imagen);
+}
+
 // ---- The provider
 
 std::unique_ptr<ProveedorDeko3d> ProveedorDeko3d::Crear() {
-  static const bool zcull = REXCVAR_GET(deko_zcull);
+  static const bool zcull = rex::x360::GetDekoSettings().zcull.Get();
   // The core's lines (device, memory blocks, uam, errors) into the game's log, logs/nfsmw_NNN.log next to the NRO.
   // A deko3d failure ends the process: the core flushes before every creation and before Fatal.
-  FijarRegistro([](const char* linea) { REXLOG_INFO("{}", linea); }, [] { rex::FlushLogging(); });
+  FijarRegistro([](const char* linea) { REXLOG_CAT_INFO(rex::log::deko, "{}", linea); }, [] { rex::log::Flush(); });
   std::unique_ptr<ProveedorDeko3d> p(new ProveedorDeko3d());
   p->dispositivo_.Crear(zcull);
   p->compilador_ = std::make_unique<Compilador>();
@@ -631,20 +630,20 @@ ProveedorDeko3d::~ProveedorDeko3d() {
   dispositivo_.Destruir();
 }
 
-std::unique_ptr<rex::ui::Presenter> ProveedorDeko3d::CreatePresenter(
-    rex::ui::Presenter::HostGpuLossCallback host_gpu_loss_callback) {
-  auto p = std::make_unique<PresentadorDeko3d>(*this, host_gpu_loss_callback);
+std::unique_ptr<rex::gpu::Presenter> ProveedorDeko3d::CreatePresenter(
+    const rex::gpu::XenosGraphicsDriverBase& driver, rex::gpu::Presenter::HostGPULossCallback host_gpu_loss_callback) {
+  auto p = std::make_unique<PresentadorDeko3d>(*this, std::move(host_gpu_loss_callback), driver);
   if (!p->Inicializar()) {
-    REXLOG_ERROR("[deko3d] No se pudo inicializar el presentador");
+    REXLOG_CAT_ERROR(rex::log::deko, "[deko3d] No se pudo inicializar el presentador");
     return nullptr;
   }
   return p;
 }
 
-std::unique_ptr<rex::ui::ImmediateDrawer> ProveedorDeko3d::CreateImmediateDrawer() {
+std::unique_ptr<rex::gpu::OverlayDrawer> ProveedorDeko3d::CreateImmediateDrawer() {
   auto d = std::make_unique<DibujanteDeko3d>(*this);
   if (!d->Inicializar()) {
-    REXLOG_ERROR("[deko3d] No se pudo inicializar el dibujante de la interfaz");
+    REXLOG_CAT_ERROR(rex::log::deko, "[deko3d] No se pudo inicializar el dibujante de la interfaz");
     return nullptr;
   }
   return d;
