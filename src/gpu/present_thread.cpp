@@ -17,6 +17,10 @@
 
 #include "gpu/graphics_state.h"
 
+#if REX_PLATFORM_SWITCH
+#include "base/switch/threading_switch.h"
+#endif
+
 namespace rex::gpu {
 
 namespace {
@@ -39,6 +43,11 @@ void SleepUntil(std::chrono::steady_clock::time_point deadline, const std::stop_
 }  // namespace
 
 void GraphicsSystem::State::PresentLoop(const std::stop_token& stop) {
+#if REX_PLATFORM_SWITCH
+  // At the default priority it waits behind the guest threads, which spin, and the frames it does not
+  // take in time are replaced by the next one.
+  RexSwitchSetCurrentThreadPriority(REX_SWITCH_PRIO_PRESENT);
+#endif
   auto next_present = std::chrono::steady_clock::now();
   while (!stop.stop_requested()) {
     const rex::gpu::FrameStatus status = driver->WaitForFrame(kFrameWaitMs);

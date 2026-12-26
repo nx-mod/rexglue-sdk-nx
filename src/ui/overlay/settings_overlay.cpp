@@ -279,7 +279,7 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
             flags |= ImGuiTreeNodeFlags_Selected;
         }
         bool open = ImGui::TreeNodeEx(node.label.c_str(), flags);
-        if (ImGui::IsItemClicked() && node.has_direct_entries) {
+        if ((ImGui::IsItemClicked() || ImGui::IsItemActivated()) && node.has_direct_entries) {
           selected_category_ = node.full_path;
         }
         if (open) {
@@ -294,7 +294,7 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
   if (selected_category_.empty())
     root_flags |= ImGuiTreeNodeFlags_Selected;
   bool root_open = ImGui::TreeNodeEx(root_label.c_str(), root_flags);
-  if (ImGui::IsItemClicked()) {
+  if (ImGui::IsItemClicked() || ImGui::IsItemActivated()) {
     selected_category_.clear();
   }
   if (root_open) {

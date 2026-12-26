@@ -61,6 +61,22 @@ constexpr std::array<Shortcut, 4> kShortcuts = {{
     {HidNpadButton_Left, VirtualKey::kF7},
 }};
 
+/** The controller as the keys that move through the menus. */
+constexpr std::array<Shortcut, 12> kMenuKeys = {{
+    {HidNpadButton_Up, VirtualKey::kUp},
+    {HidNpadButton_Down, VirtualKey::kDown},
+    {HidNpadButton_Left, VirtualKey::kLeft},
+    {HidNpadButton_Right, VirtualKey::kRight},
+    {HidNpadButton_StickLUp, VirtualKey::kUp},
+    {HidNpadButton_StickLDown, VirtualKey::kDown},
+    {HidNpadButton_StickLLeft, VirtualKey::kLeft},
+    {HidNpadButton_StickLRight, VirtualKey::kRight},
+    {HidNpadButton_A, VirtualKey::kSpace},
+    {HidNpadButton_B, VirtualKey::kEscape},
+    {HidNpadButton_ZL, VirtualKey::kPrior},
+    {HidNpadButton_ZR, VirtualKey::kNext},
+}};
+
 /** The touch panel reports in handheld pixels, whatever the display. */
 constexpr f32 kTouchWidth = 1280.0f;
 constexpr f32 kTouchHeight = 720.0f;
@@ -218,6 +234,19 @@ class SwitchUIDriver final : public IUIDriver {
       event.key = kShortcuts[i].key;
       listener.OnInputEvent(event);
     }
+    // The D-pad of a shortcut does not also move the menu it opens.
+    const ::u64 menu = (held & kShortcutHold) != 0 ? 0 : held;
+    for (size_t i = 0; i < kMenuKeys.size(); ++i) {
+      const bool down = (menu & kMenuKeys[i].button) != 0;
+      if (down == menu_key_down_[i]) {
+        continue;
+      }
+      menu_key_down_[i] = down;
+      InputEvent event;
+      event.type = down ? InputEvent::Type::kKeyDown : InputEvent::Type::kKeyUp;
+      event.key = kMenuKeys[i].key;
+      listener.OnInputEvent(event);
+    }
   }
 
   void SendTouch(IUIEventListener& listener) {
@@ -259,6 +288,7 @@ class SwitchUIDriver final : public IUIDriver {
   bool closing_ = false;
   ::PadState pad_{};
   std::array<bool, kShortcuts.size()> shortcut_down_{};
+  std::array<bool, kMenuKeys.size()> menu_key_down_{};
   bool touching_ = false;
   f32 touch_x_ = 0.0f;
   f32 touch_y_ = 0.0f;

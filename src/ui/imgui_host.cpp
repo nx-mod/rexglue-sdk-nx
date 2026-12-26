@@ -325,6 +325,10 @@ void ImGuiHost::Initialize() {
   };
 
   io.IniFilename = nullptr;
+#if REX_PLATFORM_SWITCH
+  // The controller arrives as arrow keys, Space and Escape (switch_ui_driver.cpp).
+  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+#endif
   io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
 
   ImFontConfig font_config;

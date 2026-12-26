@@ -28,6 +28,12 @@ bool UISystem::State::IsCaptureActive() const {
   if (!overlays || !overlays->IsAnyVisible()) {
     return true;
   }
+#if REX_PLATFORM_SWITCH
+  // The menus and the game share the controller, which reaches the menus as keys.
+  if (imgui->GetInputCapture().WantsKeyboard()) {
+    return false;
+  }
+#endif
   return !imgui->GetInputCapture().WantsMouse();
 }
 
