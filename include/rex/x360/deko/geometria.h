@@ -18,7 +18,8 @@
 //   - The hash is of the guest bytes at the moment the draw is recorded, which is what the ring copy reads too.
 //   - Within one epoch (one work slot, one frame, no guest wait for the GPU in between) a range is hashed once and
 //     trusted after that: the same argument as DedupeVertices (a title cannot rewrite a range it already referenced
-//     in a frame without synchronizing). A new work, a new frame or a guest wait starts a new epoch.
+//     in a frame without synchronizing). A new work, a new frame or a guest wait starts a new epoch. A memory export
+//     run on the CPU starts one too, but only for the ranges over the bytes it wrote.
 //   - A stored block is never written again while the GPU may read it. A range whose content changed gets a new
 //     block; the old one goes back to the free list only once the last work that bound it is done
 //     (Nucleo::TrabajoTerminado, and never the work still being recorded, whose slot fence is the previous one's).
@@ -96,7 +97,13 @@ class AlmacenGeometria {
   // A new frame (the LRU clock), also a new epoch.
   void NuevoFotograma(uint64_t fotograma);
   // A guest wait for the GPU: what was checked must be checked again.
-  void Olvidar() { ++epoca_; }
+  void Olvidar() { Olvidar(nullptr, reinterpret_cast<const uint8_t*>(UINTPTR_MAX)); }
+  // These bytes were written: only the ranges over them must be checked again.
+  void Olvidar(const uint8_t* desde, const uint8_t* hasta) {
+    ++epoca_;
+    olvidos_[epoca_ % olvidos_.size()] = {uint64_t(reinterpret_cast<uintptr_t>(desde)),
+                                          uint64_t(reinterpret_cast<uintptr_t>(hasta))};
+  }
 
   // Looks the range up (`bytes` guest bytes at `datos`, its host form is `bytes_host` bytes). When it is admitted
   // now, escribir(uint8_t* destino, uint32_t& vmin, uint32_t& vmax) writes its host form into the store (in order,
@@ -181,6 +188,24 @@ class AlmacenGeometria {
   static constexpr size_t kRapidas = 8192;
   std::array<Rapida, kRapidas> rapida_{};
   uint64_t epoca_ = 1;
+  std::array<std::pair<uint64_t, uint64_t>, 64> olvidos_{};  // what started epoch e: the bytes forgotten, at e % 64
+  // Checked in this epoch, or in an earlier one with none of its bytes forgotten since.
+  bool Vigente(Entrada& e) const {
+    if (e.epoca == epoca_) {
+      return true;
+    }
+    if (!e.epoca || epoca_ - e.epoca > olvidos_.size()) {
+      return false;
+    }
+    for (uint64_t x = e.epoca + 1; x <= epoca_; ++x) {
+      const auto& [desde, hasta] = olvidos_[x % olvidos_.size()];
+      if (desde < e.datos + e.bytes && e.datos < hasta) {
+        return false;
+      }
+    }
+    e.epoca = epoca_;
+    return true;
+  }
   uint64_t fotograma_ = 1;
   uint64_t trabajo_abierto_ = 0;
   uint64_t terminado_hasta_ = 0;  // every work up to this one is done

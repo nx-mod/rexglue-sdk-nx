@@ -3336,7 +3336,10 @@ void RenderDk::OlvidarExportadas(uint32_t inicio, uint32_t fin) {
   for (const auto& [desde, hasta] : exportadas_vertices_) {
     if (desde < fin && inicio < hasta) {
       dedupe_.Olvidar();
-      geometria_.Olvidar();
+      const uint8_t* const memoria = memoria_.TranslatePhysical(0);
+      for (const auto& [d, h] : exportadas_vertices_) {
+        geometria_.Olvidar(memoria + d, memoria + h);
+      }
       exportadas_vertices_.clear();
       ++export_cpu_olvidos_;
       return;
