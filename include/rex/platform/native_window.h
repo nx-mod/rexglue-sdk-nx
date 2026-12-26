@@ -22,6 +22,7 @@ struct NativeWindow {
     kWayland, /**< window is a wl_surface pointer and display a wl_display pointer. */
     kSwitch,  /**< window is a libnx NWindow pointer. */
     kX11,     /**< window is an X11 Window id stored as an integer and display a Display pointer. */
+    kAndroid, /**< window is an ANativeWindow pointer. */
   };
   Type type = Type::kNone;
   void* window = nullptr;

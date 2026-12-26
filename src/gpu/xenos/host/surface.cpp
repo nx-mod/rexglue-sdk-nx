@@ -20,6 +20,8 @@ Surface::TypeIndex NativeSurface::GetType() const {
       return kTypeIndexCAMetalLayer;
     case NativeWindow::Type::kSwitch:
       return kTypeIndexNWindow;
+    case NativeWindow::Type::kAndroid:
+      return kTypeIndexAndroidNativeWindow;
     default:
       return kTypeIndexWin32HWND;
   }

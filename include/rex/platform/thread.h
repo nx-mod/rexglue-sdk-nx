@@ -35,13 +35,6 @@
 
 namespace rex::platform {
 
-#if REX_PLATFORM_ANDROID
-/** Loads the libc symbols thread naming needs on Android API 26 and later. */
-REX_API void AndroidInitialize();
-/** Releases what AndroidInitialize loaded. */
-REX_API void AndroidShutdown();
-#endif
-
 REX_API u32 GetLogicalProcessorCount();
 
 /** Widens the process affinity to every processor. Does nothing on POSIX. */
@@ -303,7 +296,9 @@ std::jthread Spawn(std::string_view name, F&& fn) {
 
 }  // namespace rex::platform
 
-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+#if REX_PLATFORM_ANDROID
+#include <vector>
+#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
 #if REX_PLATFORM_MAC && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700
 #endif
@@ -376,6 +371,10 @@ struct REX_API Fiber {
   void* arg_ = nullptr;
   bool is_thread_fiber_ = false;
   friend void ::rex_fiber_trampoline();
+#elif REX_PLATFORM_ANDROID
+  void* stack_pointer_ = nullptr;
+  std::vector<u8> stack_;
+  bool is_thread_fiber_ = false;
 #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
   ucontext_t context_{};
   std::vector<u8> stack_;

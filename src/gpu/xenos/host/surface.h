@@ -37,6 +37,7 @@ class Surface : public rex::NonCopyable {
     kTypeIndexWin32HWND,
     kTypeIndexNWindow,      /**< The libnx window of the Switch. */
     kTypeIndexCAMetalLayer, /**< Presented via MoltenVK with VK_EXT_metal_surface. */
+    kTypeIndexAndroidNativeWindow,
   };
   /** Bit mask of `TypeIndex` values, 1 bit per surface type. */
   using TypeFlags = u32;
@@ -46,6 +47,7 @@ class Surface : public rex::NonCopyable {
     kTypeFlagWin32HWND = static_cast<TypeFlags>(1) << kTypeIndexWin32HWND,
     kTypeFlagNWindow = static_cast<TypeFlags>(1) << kTypeIndexNWindow,
     kTypeFlagCAMetalLayer = static_cast<TypeFlags>(1) << kTypeIndexCAMetalLayer,
+    kTypeFlagAndroidNativeWindow = static_cast<TypeFlags>(1) << kTypeIndexAndroidNativeWindow,
   };
 
   virtual ~Surface() = default;
@@ -125,6 +127,14 @@ class NativeSurface final : public Surface {
   }
 
   const NativeWindow& GetWindow() const { return window_; }
+
+  /**
+   * Replaces the window, as when Android gives the app a new native window on its return from the
+   * background. The presenter must be detached from this surface.
+   *
+   * @param window The new window, of type kNone while the window has no surface.
+   */
+  void SetWindow(const NativeWindow& window) { window_ = window; }
 
  protected:
   bool ReadSize(u32& width_out, u32& height_out) const override {
