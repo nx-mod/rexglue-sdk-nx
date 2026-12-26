@@ -58,10 +58,9 @@ option(REXGLUE_PLATFORM_SWITCH
 )
 
 # A Switch program is one file with no dynamic loader, so the SDK libraries are static there and
-# the modules register themselves (REX_DECLARE_MODULE in rex/module.h).
+# the modules register themselves (REX_DECLARE_MODULE in rex/module.h, with REX_STATIC_MODULES from rexbase).
 if (REXGLUE_PLATFORM_SWITCH)
   set(REXGLUE_LIBRARY_TYPE STATIC)
-  add_compile_definitions(REX_STATIC_MODULES=1)
   set(REXGLUE_ENABLE_TRACY OFF)
 else ()
   set(REXGLUE_LIBRARY_TYPE SHARED)

@@ -464,6 +464,10 @@ inline u32 EnumerateModuleInterfaces(const IModule& module, InterfaceType* out, 
   return count;
 }
 
+#if REX_PLATFORM_SWITCH && !REX_STATIC_MODULES
+#error "Link rexbase: without REX_STATIC_MODULES this module would never be found on the Switch"
+#endif
+
 #if REX_STATIC_MODULES
 /**
  * A module linked into the program (REXGLUE_STATIC_MODULES). REX_DECLARE_MODULE defines one with

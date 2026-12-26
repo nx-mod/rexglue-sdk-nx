@@ -191,6 +191,8 @@ target_sources(rexbase PRIVATE ${REXGLUE_IMGUI_SOURCES})
 set_source_files_properties(${REXGLUE_IMGUI_SOURCES} PROPERTIES COMPILE_OPTIONS -w)
 target_compile_definitions(rexbase PUBLIC "IMGUI_USER_CONFIG=\"rex/ui/imgui_config.h\"")
 if (REXGLUE_PLATFORM_SWITCH)
+  # Public: the title's own modules (its graphics driver) register themselves too
+  target_compile_definitions(rexbase PUBLIC REX_STATIC_MODULES=1)
   # Its default "open in shell" uses fork, execvp and waitpid, which Horizon lacks.
   target_compile_definitions(rexbase PRIVATE IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS)
 endif ()
