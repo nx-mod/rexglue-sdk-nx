@@ -4098,6 +4098,33 @@ SchedDataCalculatorGM107::getWtDepBar(const Instruction *insn) const
 // an instruction, that flag can tell the hw which operands are going to be
 // re-used by the next instruction. Note that the next instruction has to use
 // the same GPR id in the same operand slot.
+// Patch 28: the operand slot (0 A, 1 B, 2 C) the instruction word reads source s through, -1 when it is not known. A
+// reuse flag names a slot of the word, not a source: MOV and NOT read their only source through B, and a constant buffer
+// or immediate third source takes B and moves the second source to C.
+static int
+reuseSlotGM107(const Instruction *insn, int s)
+{
+   switch (insn->op) {
+   case OP_MOV:
+   case OP_NOT:
+      return s == 0 ? 1 : -1;
+   case OP_SHLADD:
+      return s == 0 ? 0 : s == 2 ? 1 : -1;
+   case OP_ADD: case OP_SUB: case OP_MUL: case OP_MIN: case OP_MAX:
+   case OP_AND: case OP_OR: case OP_XOR: case OP_SHL: case OP_SHR:
+   case OP_SET: case OP_SET_AND: case OP_SET_OR: case OP_SET_XOR: case OP_EXTBF:
+      return s < 2 ? s : -1;
+   case OP_MAD: case OP_FMA: case OP_SLCT: case OP_INSBF:
+      if (!insn->srcExists(2))
+         return -1;
+      if (insn->src(2).getFile() != FILE_GPR && s == 1)
+         return 2;
+      return s < 3 ? s : -1;
+   default:
+      return -1;
+   }
+}
+
 void
 SchedDataCalculatorGM107::setReuseFlag(Instruction *insn)
 {
@@ -4105,6 +4132,9 @@ SchedDataCalculatorGM107::setReuseFlag(Instruction *insn)
    BitSet defs(255, 1);
 
    if (!targ->isReuseSupported(insn))
+      return;
+   // Patch 28: not across a wait, where the threads of another warp run in between.
+   if (getWtDepBar(next))
       return;
 
    for (int d = 0; insn->defExists(d); ++d) {
@@ -4124,12 +4154,16 @@ SchedDataCalculatorGM107::setReuseFlag(Instruction *insn)
          continue;
       if (defs.test(src->reg.data.id))
          continue;
-      if (!next->srcExists(s) || next->src(s).getFile() != FILE_GPR)
+      const int slot = reuseSlotGM107(insn, s);
+      if (slot < 0)
          continue;
-      if (src->reg.data.id != next->getSrc(s)->reg.data.id)
-         continue;
-      assert(s < 4);
-      emitReuse(insn, s);
+      for (int n = 0; next->srcExists(n); ++n) {
+         if (next->src(n).getFile() == FILE_GPR && reuseSlotGM107(next, n) == slot &&
+             next->src(n).rep()->reg.data.id == src->reg.data.id) {
+            emitReuse(insn, slot);
+            break;
+         }
+      }
    }
 }
 

@@ -233,6 +233,12 @@ process per shader.
    is lowered to a flag. Without it nv50_ir could end the program with `RET` and no `EXIT`: a GPU fault (Halo 3's
    vertex shaders with structured loops, twice in the main menu).
 
+28. **Operand reuse by slot** (Halo 3, `mesa-imported/codegen/nv50_ir_emit_gm107.cpp`, `setReuseFlag`): a reuse flag names an
+   operand slot of the instruction word, but Mesa set it by source number. `MOV` and `NOT` read their source through slot
+   B, and a constant third source moves the second to C, so the flag could name a slot that held another register. Patch
+   18's order puts such pairs together (a `MOV` before the `FFMA` that scales a texture coordinate). The flag is now set
+   only when both instructions read the register through the same slot, and never across a barrier wait.
+
 Patches 8 to 26 come from fh1-nx (https://github.com/KazekiKitten/fh1-nx, GPL-3.0), which credits the ports they began in.
 
 PC-only test switches of the tool (environment; never read on the console): `UAM_SCHED` (the latencies), `UAM_SCHED_CHECK`,
