@@ -48,6 +48,17 @@ struct GlslDeko {
   std::array<uint32_t, 16> zancada_vf{};
   uint32_t vf_calculados = 0;  // bindings read at a computed index: the whole buffer (their stride is 0)
   std::array<int32_t, 16> minimo_vf{}, maximo_vf{};
+  // The same reads as hardware vertex attributes (kSpecAtributos): the storage buffers whose every read can be one, and
+  // the attributes by location. Filled whatever the specialization; the text changes only with the bit.
+  struct AtributoVf {
+    uint8_t enlace = 0;     // the storage buffer's binding
+    uint8_t formato = 0;    // Xenos vertex format; 0: the raw dwords, `palabras` of them, which the shader decodes
+    uint8_t palabras = 0;
+    bool con_signo = false, entero = false;
+    uint32_t offset = 0;    // bytes
+  };
+  uint32_t buffers_atributos = 0;
+  std::vector<AtributoVf> atributos_vf;
   std::string error;
   // Shapes that compile but that uam is known to get wrong (HowToDeko3d.md, section 6): a dynamic component
   // index into a UBO vector. One line each; the caller logs them.
@@ -103,6 +114,9 @@ constexpr uint32_t kSpecSinSignos = 1u << 10;
 // Specialization bit of a vertex shader drawn as triangle patches (Halo 3's water): r0.xyz is the point's place in the
 // patch and r1.x the patch, unpacked from the index the renderer makes (patch << 16 | u << 8 | v, in 240ths).
 constexpr uint32_t kSpecParche = 1u << 11;
+// Specialization bit of a vertex shader that reads its vertices as hardware attributes (GlslDeko::atributos_vf) where it
+// reads them at the draw's own vertex index: 18-20 % fewer instructions in Halo 3's foliage, and no memory loads.
+constexpr uint32_t kSpecAtributos = 1u << 12;
 
 }  // namespace rex::deko3d
 

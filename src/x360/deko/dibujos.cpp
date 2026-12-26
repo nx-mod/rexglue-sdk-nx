@@ -1167,6 +1167,41 @@ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
       info.zancada_vf = g.zancada_vf;
       info.minimo_vf = g.minimo_vf;
       info.maximo_vf = g.maximo_vf;
+      if (!g.atributos_vf.empty() && entrada.elementos.empty()) {
+        info.buffers_atributos = g.buffers_atributos;
+        info.por_atributos = std::make_unique<EntradaVerticesDk>();
+        EntradaVerticesDk& e = *info.por_atributos;
+        std::array<uint32_t, 16> enlace_de{};
+        for (uint32_t b = 0; b < 16; ++b) {
+          if ((g.buffers_atributos >> b) & 0x1) {
+            enlace_de[b] = uint32_t(e.enlaces.size());
+            e.estado_bufers[e.enlaces.size()] = {g.zancada_vf[b] * 4, 0};
+            e.enlaces.push_back({g.slots_vf[b], g.zancada_vf[b] * 4});
+          }
+        }
+        e.n_atributos = uint32_t(g.atributos_vf.size());
+        for (uint32_t n = 0; n < e.n_atributos; ++n) {
+          const deko::GlslDeko::AtributoVf& a = g.atributos_vf[n];
+          DkVtxAttribState& s = e.atributos[n];
+          s = Ceros<DkVtxAttribState>();
+          s.bufferId = enlace_de[a.enlace];
+          s.offset = a.offset;
+          bool r11g11b10 = false;
+          DkVtxAttribSize tamano;
+          DkVtxAttribType tipo;
+          if (!a.formato) {
+            s.size = a.palabras == 1 ? DkVtxAttribSize_1x32 : a.palabras == 2 ? DkVtxAttribSize_2x32 : DkVtxAttribSize_4x32;
+            s.type = DkVtxAttribType_Uint;
+          } else if (!AtributoDe(a.formato, false, a.con_signo, a.entero, tamano, tipo, r11g11b10)) {
+            info.buffers_atributos = 0;
+            info.por_atributos.reset();
+            break;
+          } else {
+            s.size = tamano;
+            s.type = tipo;
+          }
+        }
+      }
       info.exporta = entrada.vertices && entrada.glsl.find("xeEscritos |=") != std::string::npos;
       info.exporta_cruda = info.exporta && entrada.glsl.find("xeno_memexport_crudo(") != std::string::npos;
       info.interpoladores_listos = true;
@@ -1257,6 +1292,9 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
         }
       }
       datos_shaders_[puntero] = datos;
+      if (entrada.vertices && (espec & deko::kSpecAtributos)) {
+        info.con_atributos = puntero;
+      }
     }
     cargados_.emplace(clave, std::move(shader));
     return puntero;
@@ -1319,15 +1357,17 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
     }
     return ShaderDe(entrada, especializacion, salidas, 0, firmadas);
   }
-  if (espec & deko::kSpecSinSignos && en_fondo) {
-    // The version without the sign code draws as the general one while it compiles on the worker: the same image.
-    const uint32_t general = espec & ~deko::kSpecSinSignos;
+  if (espec & (deko::kSpecSinSignos | deko::kSpecAtributos) && en_fondo) {
+    // The version without the sign code, or with hardware attributes, draws as the general one while it compiles on the
+    // worker: the same image.
+    constexpr uint32_t kMejoras = deko::kSpecSinSignos | deko::kSpecAtributos;
+    const uint32_t general = espec & ~kMejoras;
     const deko::CacheDksh::Clave clave_general{huella, general, variante};
     if (cargados_.contains({&entrada, general, variante}) || cache_.Buscar(clave_general) ||
         cache_.EnPaquete(clave_general)) {
       if (en_fondo_.emplace(XXH3_64bits(&clave_cache, sizeof(clave_cache)), true).second) {
         std::weak_ptr<Bandeja> bandeja = bandeja_;
-        compilador_.Encolar(false, a_glsl(espirv, kTodasLasSalidas).glsl,
+        compilador_.Encolar(entrada.vertices, a_glsl(espirv, kTodasLasSalidas).glsl,
                             [bandeja, clave_cache](deko::Compilador::Resultado r) {
                               if (const auto b = bandeja.lock()) {
                                 std::lock_guard<std::mutex> cerrojo(b->candado);
@@ -1339,7 +1379,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
                               }
                             });
       }
-      return ShaderDe(entrada, especializacion & ~deko::kSpecSinSignos, salidas, variante_ps);
+      return ShaderDe(entrada, especializacion & ~kMejoras, salidas, variante_ps);
     }
   }
   static const bool solo_en_fondo = rex::x360::GetDekoSettings().compilar_solo_en_fondo.Get();
@@ -1984,6 +2024,23 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     ns_sub_estado_[i] += ahora - marca_sub;
     marca_sub = ahora;
   };
+  // --- The vertex shader first where it may read its vertices as hardware attributes: which one is loaded says how its
+  // buffers are bound
+  static const bool atributos_activos = rex::x360::GetDekoSettings().vertices_por_atributos.Get();
+  static const bool inv_tamano = rex::x360::GetDekoSettings().inv_tamano_tex.Get();
+  InfoShader& info_vs = InfoDe(*p.vs);
+  const DkShader* vs = nullptr;
+  bool por_atributos = false;
+  if (atributos_activos && info_vs.por_atributos && !parche && !exporta) {
+    vs = ShaderDe(*p.vs, (inv_tamano ? kSpecInvTamanoTex : 0u) | deko::kSpecAtributos, kTodasLasSalidas);
+    if (!vs) {
+      return Rechazar(60, "shader sin DKSH");
+    }
+    por_atributos = vs == info_vs.con_atributos;
+  }
+  std::array<DkBufExtents, 16> bufers_atributos{};
+  uint32_t n_bufers_atributos = 0;
+
   // --- Upload space for everything this draw needs from here on, all in one slot
   const uint32_t bytes_indices =
       con_indices && !indices_almacen.gpu ? (indices_de_16 ? n_indices * 2 : n_indices * 4) : 0;
@@ -2065,6 +2122,17 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   for (uint32_t i = 0; i < n_buferes_vf; ++i) {
     const BuferVf& v = buferes_vf[i];
     const uint32_t tam = (std::max(v.bytes, 16u) + 15) & ~15u;
+    // Bound as a storage buffer, or as the vertex buffer of its attributes: from the draw's first vertex, as gl_VertexID
+    // (compartidas[122]). They come in the order of the bindings, as EntradaVerticesDk's.
+    const auto enlazar = [&](DkGpuAddr gpu) {
+      if (!por_atributos || v.etapa != DkStage_Vertex || !((info_vs.buffers_atributos >> v.enlace) & 0x1)) {
+        dkCmdBufBindStorageBuffer(cmd, v.etapa, v.enlace, gpu - v.inicio, tam + v.inicio);
+        return;
+      }
+      const uint64_t primero = uint64_t(vmin) * info_vs.zancada_vf[v.enlace] * 4, hasta = uint64_t(v.inicio) + tam;
+      bufers_atributos[n_bufers_atributos++] =
+          primero < hasta ? DkBufExtents{gpu - v.inicio + primero, uint32_t(hasta - primero)} : DkBufExtents{gpu, 0};
+    };
     // Kept from an earlier frame with the same content (the geometry store, as the vertex streams): Halo 3 reads all
     // its vertices this way, and copying and byte-swapping each range every draw was most of the 24-29 MB a frame
     // the ring thread wrote.
@@ -2078,7 +2146,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
           });
       if (en_almacen.gpu) {
         geometria_.Usar(en_almacen.entrada, trabajo_);
-        dkCmdBufBindStorageBuffer(cmd, v.etapa, v.enlace, en_almacen.gpu - v.inicio, tam + v.inicio);
+        enlazar(en_almacen.gpu);
         continue;
       }
     }
@@ -2088,7 +2156,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     const uint32_t clave_orden = uint32_t(v.orden);
     uint64_t ya = 0;
     if (v.bytes && dedupe_.Buscar(direccion_cpu, v.bytes, clave_orden, ya)) {
-      dkCmdBufBindStorageBuffer(cmd, v.etapa, v.enlace, DkGpuAddr(ya) - v.inicio, tam + v.inicio);
+      enlazar(DkGpuAddr(ya));
       continue;
     }
     const deko::Subida s = nucleo_.Reservar(tam, DK_UNIFORM_BUF_ALIGNMENT);
@@ -2102,7 +2170,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     if (v.bytes) {
       dedupe_.Anotar(direccion_cpu, v.bytes, clave_orden, uint64_t(s.gpu));
     }
-    dkCmdBufBindStorageBuffer(cmd, v.etapa, v.enlace, s.gpu - v.inicio, tam + v.inicio);
+    enlazar(s.gpu);
   }
   if (bloque_halo) {
     // 256 booleans (8 words at 0x4900) then the 32 loop constants (0x4908): halo3_shader_common.h's block.
@@ -2225,7 +2293,6 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   cortar_sub(2);
   // --- Specialization and shared constants
   uint32_t especializacion = entrada->especializacion;
-  static const bool inv_tamano = rex::x360::GetDekoSettings().inv_tamano_tex.Get();
   static const bool pcf_barato = rex::x360::GetDekoSettings().pcf_barato.Get();
   if (inv_tamano) {
     especializacion |= kSpecInvTamanoTex;
@@ -2389,8 +2456,10 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   cortar_sub(3);
 
   // --- Shaders
-  const uint32_t especializacion_vs = (especializacion & ~deko::kSpecParche) | (parche ? deko::kSpecParche : 0u);
-  const DkShader* vs = ShaderDe(*p.vs, especializacion_vs, ps ? InfoDe(*ps).interpoladores : 0u);
+  if (!vs) {
+    const uint32_t especializacion_vs = (especializacion & ~deko::kSpecParche) | (parche ? deko::kSpecParche : 0u);
+    vs = ShaderDe(*p.vs, especializacion_vs, ps ? InfoDe(*ps).interpoladores : 0u);
+  }
   const DkShader* fs = ps ? ShaderDe(*ps, especializacion, 0, variante_ps, firmadas_ps) : (fs_vacio_valido_ ? &fs_vacio_ : nullptr);
   if (!vs || !fs) {
     return Rechazar(60, "shader sin DKSH");
@@ -2577,10 +2646,11 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       g_.tijera = tijera;
     }
   }
-  if (!g_.valido || entrada != g_.entrada) {
-    dkCmdBufBindVtxAttribState(cmd, entrada->atributos.data(), entrada->n_atributos);
-    dkCmdBufBindVtxBufferState(cmd, entrada->estado_bufers.data(), uint32_t(entrada->enlaces.size()));
-    g_.entrada = entrada;
+  const EntradaVerticesDk* const estado_vertices = por_atributos ? info_vs.por_atributos.get() : entrada;
+  if (!g_.valido || estado_vertices != g_.entrada) {
+    dkCmdBufBindVtxAttribState(cmd, estado_vertices->atributos.data(), estado_vertices->n_atributos);
+    dkCmdBufBindVtxBufferState(cmd, estado_vertices->estado_bufers.data(), uint32_t(estado_vertices->enlaces.size()));
+    g_.entrada = estado_vertices;
   }
   if (n_texturas && (!g_.valido || n_texturas > g_.n_texturas ||
                      std::memcmp(texturas.data(), g_.texturas.data(), n_texturas * sizeof(DkResHandle)) != 0)) {
@@ -2629,6 +2699,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // HowToDeko3d.md, section 6, item 17). With one buffer, the 5 reserved words leave room for the sixth.
   for (size_t b = 0; b < entrada->enlaces.size(); ++b) {
     dkCmdBufBindVtxBuffers(cmd, uint32_t(b), &bufers[b], 1);
+  }
+  for (uint32_t b = 0; b < n_bufers_atributos; ++b) {
+    dkCmdBufBindVtxBuffers(cmd, b, &bufers_atributos[b], 1);
   }
   cortar_etapa(3);
   DkGpuAddr dir_indices = 0;

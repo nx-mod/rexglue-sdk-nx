@@ -205,6 +205,10 @@ class DekoSettings final : public SettingOwner {
       "Renderizador nativo (22/09): aplazar el dibujo del cielo hasta despues de los opacos del "
       "mismo pase, en vez de dibujarlo el primero sobre un Z-buffer vacio. Es un solo dibujo opaco "
       "que prueba la profundidad y no la escribe, asi que la imagen es identica");
+  REX_SETTING(bool, vertices_por_atributos, true,
+              "deko3d: a translated vertex shader reads its vertices through the GPU's vertex "
+              "attributes where it can, instead of loading and decoding them in its code",
+              kInitOnly);
   REX_SETTING(bool, constantes_por_diferencias, true,
               "deko3d: las constantes de los shaders se mandan por diferencias (solo los registros "
               "que cambiaron, dentro de la lista de comandos) en vez de copiar el bloque entero en "

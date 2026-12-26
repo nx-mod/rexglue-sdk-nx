@@ -439,6 +439,10 @@ class RenderDk final : public DestinosNativos {
     // What each buffer reads per vertex (GlslDeko's zancada_vf / minimo_vf / maximo_vf); stride 0 = the whole buffer.
     std::array<uint32_t, 16> zancada_vf{};
     std::array<int32_t, 16> minimo_vf{}, maximo_vf{};
+    // The storage buffers it can read as hardware attributes instead, and that vertex state (kSpecAtributos).
+    uint32_t buffers_atributos = 0;
+    std::unique_ptr<EntradaVerticesDk> por_atributos;
+    const DkShader* con_atributos = nullptr;  // the loaded shader that does
     bool exporta = false;  // a vertex shader that writes memory (memory export)
     bool exporta_cruda = false;  // it stores its exports unpacked (xeno_memexport_crudo)
   };
