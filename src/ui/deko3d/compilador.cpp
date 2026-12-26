@@ -42,6 +42,7 @@ struct Compilador::Datos {
   std::mutex candado;
   std::condition_variable hay_trabajo;
   std::deque<Tarea> cola;
+  std::deque<Tarea> mejoras;  // taken only when `cola` is empty
   bool parar = false;
   uint32_t pendientes = 0;
 
@@ -62,12 +63,13 @@ struct Compilador::Datos {
       Tarea tarea;
       {
         std::unique_lock<std::mutex> cerrojo(candado);
-        hay_trabajo.wait(cerrojo, [this] { return parar || !cola.empty(); });
+        hay_trabajo.wait(cerrojo, [this] { return parar || !cola.empty() || !mejoras.empty(); });
         if (parar) {
           break;
         }
-        tarea = std::move(cola.front());
-        cola.pop_front();
+        std::deque<Tarea>& de = cola.empty() ? mejoras : cola;
+        tarea = std::move(de.front());
+        de.pop_front();
       }
       const uam::Stage etapa = tarea.etapa == Etapa::kVertices    ? uam::Stage::Vertex
                                : tarea.etapa == Etapa::kGeometria ? uam::Stage::Geometry
@@ -98,14 +100,14 @@ Compilador::~Compilador() {
   threadClose(&datos_->hilo);
 }
 
-void Compilador::Encolar(bool vertices, std::string glsl, Hecho hecho) {
-  Encolar(vertices ? Etapa::kVertices : Etapa::kFragmentos, std::move(glsl), std::move(hecho));
+void Compilador::Encolar(bool vertices, std::string glsl, Hecho hecho, bool mejora) {
+  Encolar(vertices ? Etapa::kVertices : Etapa::kFragmentos, std::move(glsl), std::move(hecho), mejora);
 }
 
-void Compilador::Encolar(Etapa etapa, std::string glsl, Hecho hecho) {
+void Compilador::Encolar(Etapa etapa, std::string glsl, Hecho hecho, bool mejora) {
   {
     std::lock_guard<std::mutex> cerrojo(datos_->candado);
-    datos_->cola.push_back({etapa, std::move(glsl), std::move(hecho)});
+    (mejora ? datos_->mejoras : datos_->cola).push_back({etapa, std::move(glsl), std::move(hecho)});
     ++datos_->pendientes;
   }
   datos_->hay_trabajo.notify_one();

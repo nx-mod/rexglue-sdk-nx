@@ -1327,7 +1327,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
               ++b->fallidas;
             }
           }
-        });
+        }, true);
       }
     }
     return ShaderDe(entrada, especializacion, kTodasLasSalidas);
@@ -1352,7 +1352,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
               ++b->fallidas;
             }
           }
-        });
+        }, true);
       }
     }
     return ShaderDe(entrada, especializacion, salidas, 0, firmadas);
@@ -1377,7 +1377,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
                                   ++b->fallidas;
                                 }
                               }
-                            });
+                            }, true);
       }
       return ShaderDe(entrada, especializacion & ~kMejoras, salidas, variante_ps);
     }

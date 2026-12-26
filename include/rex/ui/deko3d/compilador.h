@@ -35,9 +35,10 @@ class Compilador {
   // GLSL to DKSH, waiting for the result (the presenter's own shaders, at start).
   Resultado Compilar(bool vertices, std::string glsl);
   Resultado Compilar(Etapa etapa, std::string glsl);
-  // The same without waiting: `hecho` runs on the worker thread.
-  void Encolar(bool vertices, std::string glsl, Hecho hecho);
-  void Encolar(Etapa etapa, std::string glsl, Hecho hecho);
+  // The same without waiting: `hecho` runs on the worker thread. A `mejora` is a faster version of a shader that already
+  // draws: it waits until nothing else is queued, so a shader whose draws are being skipped never waits behind one.
+  void Encolar(bool vertices, std::string glsl, Hecho hecho, bool mejora = false);
+  void Encolar(Etapa etapa, std::string glsl, Hecho hecho, bool mejora = false);
   // Compiles waiting or queued and not finished.
   uint32_t Pendientes() const;
 
