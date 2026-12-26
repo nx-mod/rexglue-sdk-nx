@@ -525,6 +525,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   alto_out = 0;
   puntual = false;
   valido_hasta = fotograma_;
+  const uint32_t primera = ((f[1] >> 12) << 12) & 0x1FFFFFFF;
+  rango_preparado_ = {primera, primera + 1};
   if ((f[0] & 0x3) != uint32_t(xenos::FetchConstantType::kTexture)) {
     return VaciaDe(tipo_shader);
   }
@@ -674,6 +676,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   // the cube's layer once per frame, at the first draw that samples it (the Vulkan path does the same in its upload
   // command buffer, a frame later).
   if (cubo) {
+    rango_preparado_.second = uint32_t(std::min<uint64_t>(dir_base + 6 * zancada_cara, kMemoriaFisica));
     std::array<const ImagenDk*, 6> caras{};
     bool resueltas = true;
     for (uint32_t c = 0; c < 6 && resueltas; ++c) {
@@ -759,6 +762,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   const uint32_t ranura = VistaDe(textura.imagen, swizzle, tf.swizzle_host, gamma);
   // Until its next check nothing about it changes: the draws' per-fetch cache keeps the answer that long.
   auto listo = [&]() {
+    rango_preparado_.second = std::max(rango_preparado_.second, textura.rango_fin);
     valido_hasta = textura.siguiente > fotograma_ ? textura.siguiente - 1 : fotograma_;
     return ranura;
   };
@@ -1118,7 +1122,7 @@ void RenderDk::SoltarTexturasSiHaceFalta() {
     }
   }
   if (soltadas) {
-    ++generacion_texturas_;  // the per-fetch cache may name them
+    CambianTexturas(0, UINT32_MAX);  // the per-fetch cache may name them
     REXLOG_CAT_INFO(rex::log::deko, "[deko3d] texturas: {} soltadas ({} MB); quedan {} ({} MB)", soltadas, bytes >> 20, texturas_.size(),
                 bytes_texturas_ >> 20);
   }

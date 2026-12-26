@@ -710,9 +710,32 @@ class RenderDk final : public DestinosNativos {
     uint64_t valido_hasta = 0;
     uint64_t generacion = 0;
     uint32_t ranura = 0, sampler = 0, ancho = 0, alto = 0;
+    uint32_t inicio = 0, fin = 0;  // the guest bytes the answer depends on
   };
   std::array<CacheFetch, 512> cache_fetch_{};
-  uint64_t generacion_texturas_ = 1;  // goes up when a resolved texture appears or changes size
+  // Goes up when what some addresses sample changes: a resolved texture appears, changes size or swaps its image, or an
+  // export writes there. The last changes are kept, so the cache only asks again about the textures over them.
+  uint64_t generacion_texturas_ = 1;
+  std::array<std::pair<uint32_t, uint32_t>, 64> cambios_texturas_{};  // generation g's bytes, at g % 64
+  void CambianTexturas(uint32_t inicio, uint32_t fin) {
+    ++generacion_texturas_;
+    cambios_texturas_[generacion_texturas_ % cambios_texturas_.size()] = {inicio, fin};
+  }
+  bool SinCambios(CacheFetch& cache) const {
+    if (!cache.generacion || generacion_texturas_ - cache.generacion > cambios_texturas_.size()) {
+      return false;
+    }
+    for (uint64_t g = cache.generacion + 1; g <= generacion_texturas_; ++g) {
+      const auto& [inicio, fin] = cambios_texturas_[g % cambios_texturas_.size()];
+      if (inicio < cache.fin && cache.inicio < fin) {
+        return false;
+      }
+    }
+    cache.generacion = generacion_texturas_;
+    return true;
+  }
+  std::pair<uint32_t, uint32_t> rango_preparado_{};  // PrepararTextura's last answer: the guest bytes it depends on
+  uint64_t texturas_preparadas_ = 0, informe_texturas_preparadas_ = 0, informe_generacion_texturas_ = 0;
 
   // Shaders
   std::unordered_map<const EntradaShader*, InfoShader> info_shaders_;

@@ -1499,7 +1499,7 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
     Resuelta& r = it->second;
     if (r.imagen.ancho == ancho && r.imagen.alto == alto && r.imagen.formato == formato_host) {
       if (r.formato_guest != formato || r.imagen.intercambio_rb != intercambio_rb) {
-        ++generacion_texturas_;  // changes the swizzle it is sampled with
+        CambianTexturas(base, base + 1);  // changes the swizzle it is sampled with
       }
       r.formato_guest = formato;
       r.imagen.intercambio_rb = intercambio_rb;
@@ -1526,11 +1526,11 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
       Resuelta& de_vuelta = resueltas_.emplace(base, std::move(vuelta->second)).first->second;
       resueltas_otras_.erase(vuelta);
       if (de_vuelta.formato_guest != formato || de_vuelta.imagen.intercambio_rb != intercambio_rb) {
-        ++generacion_texturas_;
+        CambianTexturas(base, base + 1);
       }
       de_vuelta.formato_guest = formato;
       de_vuelta.imagen.intercambio_rb = intercambio_rb;
-      ++generacion_texturas_;  // that address is sampled from this one again
+      CambianTexturas(base, base + 1);  // that address is sampled from this one again
       return &de_vuelta;
     }
   }
@@ -1548,7 +1548,7 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
   r.imagen.intercambio_rb = intercambio_rb;
   REXLOG_CAT_INFO(rex::log::deko, "[deko3d] textura resuelta en {:08X}, {}x{}, formato {}{}", base, ancho, alto, formato,
               profundidad ? " (profundidad)" : "");
-  ++generacion_texturas_;  // that address is now sampled from the resolved texture
+  CambianTexturas(base, base + 1);  // that address is now sampled from the resolved texture
   return &resueltas_.emplace(base, std::move(r)).first->second;
 }
 
@@ -2073,7 +2073,6 @@ void RenderDk::IntercambiarImagenes(ImagenDk& destino, ImagenDk& resuelta) {
   std::swap(destino.imagen, resuelta.imagen);
   std::swap(destino.memoria, resuelta.memoria);
   std::swap(destino.serie, resuelta.serie);  // the descriptors go with their image
-  ++generacion_texturas_;  // the address now samples another image: the per-fetch cache looks again
   borrado_previo_.erase(destino.serie);  // the target holds another image: its last clear no longer holds
   OlvidarEstado();  // the bound target, if it was this one, is another image now
   invalidar_zcull_ |= destino.profundidad;
@@ -2187,6 +2186,7 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
                       resuelta->imagen.alto == profundidad->alto && resuelta->imagen.formato == profundidad->formato;
   if (sin_copia && entero && (borrara || rex::x360::GetDekoSettings().intercambiar_sin_borrado.Get())) {
     IntercambiarImagenes(*profundidad, resuelta->imagen);
+    CambianTexturas(base, base + 1);  // the address now samples another image
     profundidad->contenido_invalido = true;  // its content is in the texture now
     profundidad->resuelta_base = base;
     resuelta->escrita = true;
@@ -3530,23 +3530,10 @@ void RenderDk::AplicarExportaciones(uint32_t ranura, bool en_medio) {
 
 void RenderDk::TexturasBajoExportaciones() {
   ++export_serie_;
-  // The draws' per-fetch texture cache asks again only when an exported range lies under a texture (PrepararTextura
-  // rechecks those): bumped every frame, each draw looked its textures up again (1 -> 5.8 us a draw in Halo 3).
-  bool bajo_textura = false;
-  for (auto it = texturas_.begin(); it != texturas_.end() && !bajo_textura; ++it) {
-    const TexturaDk& t = it->second;
-    if (!t.rango_fin) {
-      continue;
-    }
-    for (auto e = exportados_.rbegin(); e != exportados_.rend() && e->serie == export_serie_; ++e) {
-      if (e->inicio < t.rango_fin && t.rango_inicio < e->fin) {
-        bajo_textura = true;
-        break;
-      }
-    }
-  }
-  if (bajo_textura) {
-    ++generacion_texturas_;
+  // The draws' per-fetch texture cache asks again only about the textures over an exported range (PrepararTextura
+  // rechecks those).
+  for (auto e = exportados_.rbegin(); e != exportados_.rend() && e->serie == export_serie_; ++e) {
+    CambianTexturas(e->inicio, e->fin);
   }
 }
 
@@ -3633,6 +3620,8 @@ void RenderDk::InformePeriodico() {
     informe_muestras_aciertos_ = muestras_aciertos_;
     informe_huellas_aplazadas_ = huellas_aplazadas_;
     informe_texturas_reusadas_ = texturas_reusadas_;
+    informe_texturas_preparadas_ = texturas_preparadas_;
+    informe_generacion_texturas_ = generacion_texturas_;
   };
   if (!informe_ns_) {
     tomar();
@@ -3774,13 +3763,16 @@ void RenderDk::InformePeriodico() {
   X360_INFORME(
       "[deko3d] comprobacion de texturas: por fotograma {:.2f} MB leidos para sus huellas, {:.2f} MB ahorrados por "
       "muestreo ({:.1f} recomprobaciones solo con la muestra), {:.1f} aplazadas por el presupuesto; muestreo {} ({} "
-      "con las dos huellas, {} muestras distintas en total); {:.0f} % de los dibujos reusan las texturas del anterior",
+      "con las dos huellas, {} muestras distintas en total); {:.0f} % de los dibujos reusan las texturas del anterior; por "
+      "fotograma {:.0f} texturas buscadas y {:.1f} cambios",
       double(bytes_huella_ - informe_bytes_huella_) / 1048576.0 / fotogramas,
       double(bytes_ahorrados_muestra_ - informe_bytes_ahorrados_muestra_) / 1048576.0 / fotogramas,
       double(muestras_aciertos_ - informe_muestras_aciertos_) / fotogramas,
       double(huellas_aplazadas_ - informe_huellas_aplazadas_) / fotogramas,
       muestreo_huellas_ > 0 ? "activo" : muestreo_huellas_ == 0 ? "APAGADO" : "sin empezar", muestras_comprobadas_,
-      muestras_distintas_, dibujos ? 100.0 * double(texturas_reusadas_ - informe_texturas_reusadas_) / double(dibujos) : 0.0);
+      muestras_distintas_, dibujos ? 100.0 * double(texturas_reusadas_ - informe_texturas_reusadas_) / double(dibujos) : 0.0,
+      double(texturas_preparadas_ - informe_texturas_preparadas_) / fotogramas,
+      double(generacion_texturas_ - informe_generacion_texturas_) / fotogramas);
   if (geometria_.activo()) {
     const deko::AlmacenGeometria::Estadisticas& g = geometria_.estadisticas();
     const deko::AlmacenGeometria::Estadisticas& a = informe_geometria_;

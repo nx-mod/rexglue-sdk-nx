@@ -1886,8 +1886,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       }
       const uint32_t* fetch = r + kRegFetch + uint32_t(sampler.registro) * 6;
       CacheFetch& cache = cache_fetch_[ClaveFetch(fetch) & (cache_fetch_.size() - 1)];
-      if (!(fotograma_ <= cache.valido_hasta && cache.generacion == generacion_texturas_ &&
-            std::memcmp(cache.fetch.data(), fetch, sizeof(cache.fetch)) == 0)) {
+      if (!(fotograma_ <= cache.valido_hasta && std::memcmp(cache.fetch.data(), fetch, sizeof(cache.fetch)) == 0 &&
+            SinCambios(cache))) {
+        ++texturas_preparadas_;
         bool puntual = false;
         uint32_t ancho = 0, alto = 0;
         uint64_t valido_hasta = fotograma_;
@@ -1899,6 +1900,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         cache.alto = alto;
         cache.fotograma = fotograma_;
         cache.generacion = generacion_texturas_;
+        cache.inicio = rango_preparado_.first;
+        cache.fin = rango_preparado_.second;
         std::memcpy(cache.fetch.data(), fetch, sizeof(cache.fetch));
       }
       valido_minimo = std::min(valido_minimo, cache.valido_hasta);
