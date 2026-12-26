@@ -51,7 +51,18 @@ bool NoNativeExclusiveMove(int error) {
 }
 
 int MoveReplace(const std::filesystem::path& from, const std::filesystem::path& to) {
-  return rename(from.c_str(), to.c_str()) == 0 ? 0 : errno;
+  if (rename(from.c_str(), to.c_str()) == 0) {
+    return 0;
+  }
+  const int error = errno;
+  // The Switch's SD card does not rename over an existing file. Linux never reports that for one.
+  struct stat source{};
+  struct stat target{};
+  if (error == EEXIST && stat(from.c_str(), &source) == 0 && stat(to.c_str(), &target) == 0 &&
+      S_ISREG(source.st_mode) && S_ISREG(target.st_mode) && unlink(to.c_str()) == 0) {
+    return rename(from.c_str(), to.c_str()) == 0 ? 0 : errno;
+  }
+  return error;
 }
 
 int MoveNoReplace(const std::filesystem::path& from, const std::filesystem::path& to) {

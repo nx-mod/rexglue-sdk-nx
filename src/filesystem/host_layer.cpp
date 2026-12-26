@@ -138,6 +138,14 @@ class HostStream final : public NodeStream {
   std::unique_ptr<memory::MappedMemory> map_;
 };
 
+/** A folder on a host whose open() takes files only. The nodes hold its list, so it has no data. */
+class FolderStream final : public NodeStream {
+ public:
+  [[nodiscard]] Result<size_t> Read(std::span<u8> /*buffer*/, u64 /*offset*/) override {
+    return Err<size_t>(BuildError(FileSystemError::kIsDirectory, "a folder has no data to read"));
+  }
+};
+
 }  // namespace
 
 HostLayer::HostLayer(std::filesystem::path root, bool writable, bool hides_bookkeeping)
@@ -223,9 +231,19 @@ Result<std::vector<LayerEntry>> HostLayer::List(std::string_view path) {
 }
 
 Result<std::unique_ptr<NodeStream>> HostLayer::Open(std::string_view path, Access access) {
-  REX_TRY(std::unique_ptr<HostFile> file, HostFile::OpenExisting(HostPath(path), access));
+  const std::filesystem::path full_path = HostPath(path);
+  auto file = HostFile::OpenExisting(full_path, access);
+  if (!file) {
+    // The Switch reports a folder as not found here. Linux opens it like a file.
+    if (CodeOf(file.error()) == FileSystemError::kNotFound) {
+      if (const auto info = HostStat(full_path); info && info->directory) {
+        return std::unique_ptr<NodeStream>(std::make_unique<FolderStream>());
+      }
+    }
+    return Err<std::unique_ptr<NodeStream>>(file.error());
+  }
   return std::unique_ptr<NodeStream>(std::make_unique<HostStream>(
-      access, std::move(file), !writable_ && !CanWrite(access) && !CanSetLength(access)));
+      access, std::move(*file), !writable_ && !CanWrite(access) && !CanSetLength(access)));
 }
 
 Result<LayerEntry> HostLayer::Create(std::string_view path, FileAttributes attributes) {
