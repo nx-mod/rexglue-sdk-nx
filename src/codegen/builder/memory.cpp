@@ -62,13 +62,17 @@ void EmitAtomicLoadReserve(BuilderContext& ctx, const char* ptr_type, const char
   if (ctx.insn.operands[1] != 0)
     ctx.Print("{}.u32 + ", ctx.R(ctx.insn.operands[1]));
   ctx.Println("{}.u32;", ctx.R(ctx.insn.operands[2]));
+  ctx.Println("\t{} = {};", ctx.ReservedAddress(), ctx.EA());
   ctx.Println("\t{}.{} = *({}*)REX_RAW_ADDR({});", ctx.Reserved(), reserved_field, ptr_type,
               ctx.EA());
   ctx.Println("\t{}.u64 = {}({}.{});", ctx.R(ctx.insn.operands[0]), bswap_func, ctx.Reserved(),
               reserved_field);
 }
 
-/** Emits stwcx. or stdcx. as a compare and swap against the reservation that sets cr0. */
+/**
+ * Emits stwcx. or stdcx. as a compare and swap against the reservation that sets cr0. It fails
+ * without storing unless the reservation is on this address, and always ends the reservation.
+ */
 void EmitAtomicStoreConditional(BuilderContext& ctx, const char* ptr_type, const char* bswap_func,
                                 const char* field) {
   ctx.Print("\t{} = ", ctx.EA());
@@ -78,11 +82,12 @@ void EmitAtomicStoreConditional(BuilderContext& ctx, const char* ptr_type, const
   ctx.Println("\t{}.lt = 0;", ctx.CR(0));
   ctx.Println("\t{}.gt = 0;", ctx.CR(0));
   ctx.Println(
-      "\t{}.eq = reinterpret_cast<std::atomic<{}>*>(REX_RAW_ADDR({}))"
+      "\t{}.eq = {} == {} && reinterpret_cast<std::atomic<{}>*>(REX_RAW_ADDR({}))"
       "->compare_exchange_strong({}.{}, {}({}.{}), "
       "std::memory_order_acq_rel, std::memory_order_acquire);",
-      ctx.CR(0), ptr_type, ctx.EA(), ctx.Reserved(), field, bswap_func, ctx.R(ctx.insn.operands[0]),
-      field);
+      ctx.CR(0), ctx.ReservedAddress(), ctx.EA(), ptr_type, ctx.EA(), ctx.Reserved(), field,
+      bswap_func, ctx.R(ctx.insn.operands[0]), field);
+  ctx.Println("\t{} = ~u64(0);", ctx.ReservedAddress());
 }
 
 /** Emits a D-form sign extending load, `rD = sign_extend(LOAD(rA + d))`. */

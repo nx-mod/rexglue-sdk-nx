@@ -478,8 +478,11 @@ bool IsBlendConstantAlphaReplicated(const xenos::RegisterFile& regs, u32 normali
         blend_control.color_comb_fcn == xenos::BlendOp::kMax) {
       continue;
     }
-    for (xenos::BlendFactor factor :
-         {blend_control.color_srcblend, blend_control.color_destblend}) {
+    // Copies: GCC cannot build an initializer list of enums out of bit fields
+    const xenos::BlendFactor color_factors[] = {
+        static_cast<xenos::BlendFactor>(blend_control.color_srcblend),
+        static_cast<xenos::BlendFactor>(blend_control.color_destblend)};
+    for (xenos::BlendFactor factor : color_factors) {
       switch (factor) {
         case xenos::BlendFactor::kConstantColor:
         case xenos::BlendFactor::kOneMinusConstantColor:

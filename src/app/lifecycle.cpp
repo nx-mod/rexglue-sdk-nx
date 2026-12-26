@@ -62,6 +62,8 @@ BOOL WINAPI ConsoleHandler(DWORD type) {
 void ResetTeardown() {
   g_teardown_done = false;
 }
+#elif REX_PLATFORM_SWITCH
+void ResetTeardown() {}
 #else
 struct sigaction g_old_int{};
 struct sigaction g_old_term{};
@@ -153,6 +155,13 @@ void FinishTeardown() {
   g_teardown_done = true;
   g_teardown_done.notify_all();
 }
+#elif REX_PLATFORM_SWITCH
+// Horizon has no signals, exit_switch.cpp follows the applet's exit requests
+void InstallSignalHandlers() {}
+
+void RemoveSignalHandlers() {}
+
+void FinishTeardown() {}
 #else
 void InstallSignalHandlers() {
   const sigset_t set = ShutdownSignals();

@@ -707,6 +707,11 @@ u32 FindRestoreHelper(const AnalysisState& state, const MillicodeEntry& entry) {
   size_t config_funcs = 0, config_chunks = 0;
   for (const auto& [address, cfg] : config.functions) {
     if (const auto* existing = graph.GetFunction(address); existing && existing->GetMillicode()) {
+      // XenonAnalyse's lists name every save and restore entry as a plain function, "0x8258E000" = {}.
+      // An entry that only says a function starts here leaves the helper as it is.
+      if (cfg.name.empty() && !cfg.GetSize(address) && !cfg.IsChunk() && !cfg.share_registers) {
+        continue;
+      }
       return Err(ErrorCategory::kValidation,
                  std::format("function 0x{:08X} is millicode, which no config entry may replace",
                              address));

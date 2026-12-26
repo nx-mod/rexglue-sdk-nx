@@ -222,12 +222,11 @@ X_STATUS FileObject::ReadScatter(TitleRuntime& runtime, u32 segments_address, u3
     }
 
     u32 bytes_read = 0;
-    result = ReadInternal(
-        runtime, read_buffer, read_length,
-        byte_offset ? ((byte_offset != ~u64{0} && byte_offset != ~u64{1}) ? byte_offset + read_total
-                                                                          : byte_offset)
-                    : -1,
-        &bytes_read, apc_context, false);
+    // -1 and -2 stand for the file's own position. Any other value is an offset, 0 included.
+    const bool at_position = byte_offset == ~u64{0} || byte_offset == ~u64{1};
+    result = ReadInternal(runtime, read_buffer, read_length,
+                          at_position ? byte_offset : byte_offset + read_total, &bytes_read,
+                          apc_context, false);
 
     if (result != X_STATUS_SUCCESS) {
       break;

@@ -153,7 +153,8 @@ std::string BuilderContext::R(size_t index) {
 
 std::string BuilderContext::F(size_t index) {
   const auto& cfg = GetConfig();
-  if (!fn.GetMillicode() && ((cfg.non_argument_registers_as_local_variables && index == 0) ||
+  if (!fn.GetMillicode() && ((cfg.non_argument_registers_as_local_variables &&
+                              !fn.IsRegisterSharing() && index == 0) ||
                              (CanLocalizeNonVolatiles() && index >= 14))) {
     locals.f[index] = true;
     return std::format("f{}", index);
@@ -164,7 +165,8 @@ std::string BuilderContext::F(size_t index) {
 std::string BuilderContext::V(size_t index) {
   const auto& cfg = GetConfig();
   if (!fn.GetMillicode() &&
-      ((cfg.non_argument_registers_as_local_variables && (index >= 32 && index <= 63)) ||
+      ((cfg.non_argument_registers_as_local_variables && !fn.IsRegisterSharing() &&
+        (index >= 32 && index <= 63)) ||
        (CanLocalizeNonVolatiles() &&
         ((index >= 14 && index <= 31) || (index >= 64 && index <= 127))))) {
     locals.v[index] = true;
@@ -174,7 +176,7 @@ std::string BuilderContext::V(size_t index) {
 }
 
 std::string BuilderContext::CR(size_t index) {
-  if (GetConfig().cr_registers_as_local_variables) {
+  if (GetConfig().cr_registers_as_local_variables && !fn.IsRegisterSharing()) {
     locals.cr[index] = true;
     return std::format("cr{}", index);
   }
@@ -182,7 +184,7 @@ std::string BuilderContext::CR(size_t index) {
 }
 
 const char* BuilderContext::CTR() {
-  if (GetConfig().ctr_as_local_variable) {
+  if (GetConfig().ctr_as_local_variable && !fn.IsRegisterSharing()) {
     locals.ctr = true;
     return "ctr";
   }
@@ -190,7 +192,7 @@ const char* BuilderContext::CTR() {
 }
 
 const char* BuilderContext::XER() {
-  if (GetConfig().xer_as_local_variable) {
+  if (GetConfig().xer_as_local_variable && !fn.IsRegisterSharing()) {
     locals.xer = true;
     return "xer";
   }
@@ -203,6 +205,14 @@ const char* BuilderContext::Reserved() {
     return "reserved";
   }
   return "ctx.reserved";
+}
+
+const char* BuilderContext::ReservedAddress() {
+  if (GetConfig().reserved_register_as_local_variable) {
+    locals.reserved_address = true;
+    return "reserved_address";
+  }
+  return "ctx.reserved_address";
 }
 
 const char* BuilderContext::Temp() {
@@ -254,8 +264,14 @@ void BuilderContext::EmitCallToFunction(const FunctionNode& target_fn) {
   }
 
   if (target_fn.IsRegisterSharing()) {
-    Println("\t{}", kSyncToCtx);
     emit_ctx.Reference(name);
+    for (const auto& edge : fn.GetTailCalls()) {
+      if (edge.site == base) {
+        EmitJumpSharingRegisters(std::format("{}(ctx, base);", name), "\t");
+        return;
+      }
+    }
+    Println("\t{}", kSyncToCtx);
     Println("\t{}(ctx, base);", name);
     Println("\t{}", kSyncFromCtx);
     return;
@@ -263,6 +279,56 @@ void BuilderContext::EmitCallToFunction(const FunctionNode& target_fn) {
 
   emit_ctx.Reference(name);
   Println("\t{}(ctx, base);", name);
+}
+
+bool BuilderContext::HasRegistersToShare() const {
+  const auto any = [](const auto& used) {
+    return std::any_of(std::begin(used), std::end(used), [](bool value) { return value; });
+  };
+  return any(locals.r) || any(locals.f) || any(locals.v) || any(locals.cr) || locals.ctr ||
+         locals.xer;
+}
+
+bool BuilderContext::NeedsSharingOnIndirectJump() const {
+  const auto any = [](const bool* from, const bool* to) {
+    return std::any_of(from, to, [](bool value) { return value; });
+  };
+  return any(locals.r + 14, locals.r + 32) || any(locals.f + 14, locals.f + 32) ||
+         any(locals.v + 14, locals.v + 32) || any(locals.v + 64, locals.v + 128) ||
+         any(locals.cr + 2, locals.cr + 5);
+}
+
+void BuilderContext::EmitJumpSharingRegisters(std::string_view call, std::string_view indent) {
+  std::vector<std::string> regs;
+  const auto add = [&](char prefix, const auto& used) {
+    for (size_t i = 0; i < std::size(used); ++i) {
+      if (used[i])
+        regs.push_back(std::format("{}{}", prefix, i));
+    }
+  };
+  add('r', locals.r);
+  add('f', locals.f);
+  add('v', locals.v);
+  for (size_t i = 0; i < 8; ++i) {
+    if (locals.cr[i])
+      regs.push_back(std::format("cr{}", i));
+  }
+  if (locals.ctr)
+    regs.push_back("ctr");
+  if (locals.xer)
+    regs.push_back("xer");
+  if (regs.empty()) {
+    Println("{}{}", indent, call);
+    return;
+  }
+  Println("{}{{", indent);
+  for (const auto& reg : regs)
+    Println("{0}\tconst auto s_{1} = ctx.{1}; ctx.{1} = {1};", indent, reg);
+  Println("{}\t{}", indent, call);
+  // r0, r11, r12, f0 and v32 to v63 are volatile, so only the registers a caller keeps go back
+  for (const auto& reg : regs)
+    Println("{0}\tctx.{1} = s_{1};", indent, reg);
+  Println("{}}}", indent);
 }
 
 bool BuilderContext::CanTailCall() const {
@@ -400,7 +466,10 @@ void BuilderContext::EmitConditionalBranch(bool negate, std::string_view cond) {
           const std::string name = target_fn->GetSymbol(emit_ctx.config.variant);
           emit_ctx.Reference(name);
           Println("\tif ({}{}.{}) {{", negate ? "!" : "", CR(insn.operands[0]), cond);
-          Println("\t\t{}(ctx, base);", name);
+          if (target_fn->IsRegisterSharing())
+            EmitJumpSharingRegisters(std::format("{}(ctx, base);", name), "\t\t");
+          else
+            Println("\t\t{}(ctx, base);", name);
           Println("\t\treturn;");
           Println("\t}}");
         } else if (call_target->IsImport()) {

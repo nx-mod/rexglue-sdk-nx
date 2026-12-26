@@ -1,9 +1,12 @@
 #include "filesystem/host_layer.h"
 
 #include <algorithm>
+#include <cstring>
 #include <format>
 #include <fstream>
+#include <mutex>
 #include <system_error>
+#include <vector>
 
 #include <rex/types.h>
 #include <rex/filesystem/file_system_error.h>
@@ -32,15 +35,15 @@ bool IsHostName(std::string_view name) {
 
 class HostStream final : public NodeStream {
  public:
-  HostStream(Access access, std::unique_ptr<HostFile> file)
-      : access_(access), file_(std::move(file)) {}
+  HostStream(Access access, std::unique_ptr<HostFile> file, bool read_ahead)
+      : access_(access), file_(std::move(file)), read_ahead_(read_ahead) {}
 
   [[nodiscard]] Result<size_t> Read(std::span<u8> buffer, u64 offset) override {
     if (!CanRead(access_)) {
       return Err<size_t>(
           BuildError(FileSystemError::kAccessDenied, "the file was opened without read"));
     }
-    REX_TRY(const size_t count, file_->Read(offset, buffer));
+    REX_TRY(const size_t count, ReadAhead(offset, buffer));
     if (count == 0 && !buffer.empty()) {
       return Err<size_t>(
           BuildError(FileSystemError::kEndOfFile, "read starts at or past the end of the file"));
@@ -86,8 +89,52 @@ class HostStream final : public NodeStream {
   }
 
  private:
+  static constexpr size_t kWindowBytes = 256 * 1024;
+  static constexpr size_t kMaxWindowedRead = kWindowBytes / 4;
+
+  /**
+   * Reads through a window of the file kept in memory. A title that streams small pieces of a large
+   * file in order then goes to an SD card once per window. Larger reads go straight to the file.
+   */
+  [[nodiscard]] Result<size_t> ReadAhead(u64 offset, std::span<u8> buffer) {
+    if (buffer.empty() || buffer.size() > kMaxWindowedRead) {
+      return file_->Read(offset, buffer);
+    }
+    {
+      std::lock_guard lock(window_mutex_);
+      if (read_ahead_) {
+        if (offset >= window_offset_ && offset + buffer.size() <= window_offset_ + window_size_) {
+          ++window_hits_;
+        } else {
+          window_.resize(kWindowBytes);
+          window_size_ = 0;
+          REX_TRY(window_size_, file_->Read(offset, window_));
+          window_offset_ = offset;
+          // A file that is not read in order only pays for the window
+          read_ahead_ = ++window_fills_ < 8 || window_hits_ >= window_fills_;
+        }
+        const size_t start = static_cast<size_t>(offset - window_offset_);
+        const size_t count = std::min(buffer.size(), window_size_ - start);
+        std::memcpy(buffer.data(), window_.data() + start, count);
+        if (!read_ahead_) {
+          window_size_ = 0;
+          window_ = {};
+        }
+        return count;
+      }
+    }
+    return file_->Read(offset, buffer);
+  }
+
   Access access_;
   std::unique_ptr<HostFile> file_;
+  std::mutex window_mutex_;
+  std::vector<u8> window_;
+  u64 window_offset_ = 0;
+  size_t window_size_ = 0;
+  u32 window_fills_ = 0;
+  u32 window_hits_ = 0;
+  bool read_ahead_;
   std::unique_ptr<memory::MappedMemory> map_;
 };
 
@@ -177,7 +224,8 @@ Result<std::vector<LayerEntry>> HostLayer::List(std::string_view path) {
 
 Result<std::unique_ptr<NodeStream>> HostLayer::Open(std::string_view path, Access access) {
   REX_TRY(std::unique_ptr<HostFile> file, HostFile::OpenExisting(HostPath(path), access));
-  return std::unique_ptr<NodeStream>(std::make_unique<HostStream>(access, std::move(file)));
+  return std::unique_ptr<NodeStream>(std::make_unique<HostStream>(
+      access, std::move(file), !writable_ && !CanWrite(access) && !CanSetLength(access)));
 }
 
 Result<LayerEntry> HostLayer::Create(std::string_view path, FileAttributes attributes) {

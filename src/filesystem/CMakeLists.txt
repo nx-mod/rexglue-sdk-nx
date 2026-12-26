@@ -2,7 +2,9 @@ add_library(
   rexfilesystem-objects OBJECT
   container.cpp
   container_layer.cpp
+  disc_image_extract.cpp
   file_system.cpp
+  first_launch.cpp
   gdfx.cpp
   host_layer.cpp
   lzx.cpp

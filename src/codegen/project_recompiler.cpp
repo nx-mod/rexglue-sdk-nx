@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <optional>
 #include <span>
@@ -141,6 +143,29 @@ std::string FingerprintModule(const RecompilerConfig& cfg,
   }
 
   return ComputeInputFingerprint(inputs, sdk_version, flags);
+}
+
+/**
+ * With REXGLUE_DUMP_IMAGE=<file>, writes the loaded image of a module, decrypted and decompressed,
+ * for tools that read the game's data without an XEX parser. A DLL goes to <file>.<its name>.
+ */
+void DumpImage(const rex::kernel::XEXModule& xex, std::string_view dll_name) {
+  namespace fs = std::filesystem;
+  const char* path = std::getenv("REXGLUE_DUMP_IMAGE");
+  if (!path || !*path) {
+    return;
+  }
+  fs::path out(path);
+  if (!dll_name.empty()) {
+    out.replace_filename(out.stem().string() + "." + fs::path(dll_name).stem().string() +
+                         out.extension().string());
+  }
+  const auto view = BinaryView::FromModule(xex);
+  const u32 base = xex.GetBaseAddress();
+  if (const u8* image = view.Translate(base)) {
+    std::ofstream(out, std::ios::binary)
+        .write(reinterpret_cast<const char*>(image), static_cast<std::streamsize>(view.GetImageSize()));
+  }
 }
 
 void ReportBinaryInfo(IProgressReporter* reporter, std::string_view display_name,
@@ -438,6 +463,7 @@ Result<void> ProjectRecompiler::RunTree(const ProjectRecompilerOptions& opts,
     auto executable = runtime->GetObjectTable().Get<rex::kernel::ModuleObject>(
         runtime->GetModuleRegistry().GetExecutable().value_or(0));
     ReportBinaryInfo(opts.reporter, entry_display_name, *executable->GetXEX());
+    DumpImage(*executable->GetXEX(), {});
     return BinaryView::FromModule(*executable->GetXEX());
   }();
 
@@ -495,6 +521,7 @@ Result<void> ProjectRecompiler::RunTree(const ProjectRecompilerOptions& opts,
       auto dll_display_name =
           std::filesystem::path(targeted[i].config.file_path).filename().string();
       ReportBinaryInfo(opts.reporter, dll_display_name, *user_mod->GetXEX());
+      DumpImage(*user_mod->GetXEX(), dll_display_name);
       dll_views.push_back(BinaryView::FromModule(*user_mod->GetXEX()));
     }
     runtime->GetModuleRegistry().UnloadUserModule(*loaded, false);

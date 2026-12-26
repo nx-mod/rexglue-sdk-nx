@@ -105,21 +105,39 @@ macro (rexglue_project name)
   if (REXGLUE_RECOMP_MAX_FILE_SIZE)
     set(_rexglue_codegen_max_file_size MAX_FILE_SIZE "${REXGLUE_RECOMP_MAX_FILE_SIZE}")
   endif ()
-  rexglue_add_codegen(
-    ${name}_codegen
-    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/${name}_manifest.toml"
-    OUTPUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/${_rexglue_project_OUTPUT_DIR}"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    TOOL $<TARGET_FILE:rex::rexglue> ${_rexglue_codegen_max_file_size}
-    SOURCES ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES} ${REXGLUE_SHADER_CACHE_SOURCE}
-    BYPRODUCTS ${_rexglue_shader_cache_files}
-    LISTS_RECORD "${_rexglue_project_lists}"
-  )
+  # A cross build has no rexglue it can run. It needs the sources a host SDK generated.
+  if (TARGET rex::rexglue)
+    rexglue_add_codegen(
+      ${name}_codegen
+      MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/${name}_manifest.toml"
+      OUTPUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/${_rexglue_project_OUTPUT_DIR}"
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      TOOL $<TARGET_FILE:rex::rexglue> ${_rexglue_codegen_max_file_size}
+      SOURCES ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES} ${REXGLUE_SHADER_CACHE_SOURCE}
+      BYPRODUCTS ${_rexglue_shader_cache_files}
+      LISTS_RECORD "${_rexglue_project_lists}"
+    )
+    # An Android build of the SDK source tree builds rex::rexglue in the target rexglue-host. The
+    # imported tool carries no dependency on it.
+    if (TARGET rexglue-host)
+      add_dependencies(${name}_codegen rexglue-host)
+    endif ()
+  elseif (NOT REXGLUE_ENTRYPOINT_GENERATED_SOURCES)
+    message(
+      FATAL_ERROR
+        "No generated sources in ${_rexglue_project_OUTPUT_DIR} and no rexglue to make them. Run "
+        "'rexglue codegen ${name}_manifest.toml' with a host SDK first."
+    )
+  endif ()
   unset(_rexglue_project_lists)
-  # An Android build of the SDK source tree builds rex::rexglue in the target rexglue-host. The
-  # imported tool carries no dependency on it.
-  if (TARGET rexglue-host)
-    add_dependencies(${name}_codegen rexglue-host)
+
+  # Guest DLL modules are shared libraries, or static where the platform cannot load one.
+  if (NOT REXGLUE_MODULE_LIBRARY_TYPE)
+    if (REXGLUE_PLATFORM_SWITCH)
+      set(REXGLUE_MODULE_LIBRARY_TYPE STATIC)
+    else ()
+      set(REXGLUE_MODULE_LIBRARY_TYPE SHARED)
+    endif ()
   endif ()
 
   _rexglue_record_generated_list(
@@ -154,7 +172,9 @@ macro (rexglue_setup_host_library library_name)
                             ${REXGLUE_ENTRYPOINT_INCLUDE_DIR}
   )
   target_link_libraries(${library_name} PRIVATE rex::sdk)
-  add_dependencies(${library_name} ${_rexglue_project_name}_codegen)
+  if (TARGET ${_rexglue_project_name}_codegen)
+    add_dependencies(${library_name} ${_rexglue_project_name}_codegen)
+  endif ()
   unset(_rexglue_project_name)
 endmacro ()
 
@@ -178,13 +198,17 @@ macro (rexglue_setup_target target_name)
       ${_rexglue_project_name}_recompiled
       "${REXGLUE_ENTRYPOINT_INCLUDE_DIR}/${REXGLUE_ENTRYPOINT_PREFIX}_pch.h"
     )
-    add_dependencies(${_rexglue_project_name}_recompiled ${_rexglue_project_name}_codegen)
+    if (TARGET ${_rexglue_project_name}_codegen)
+      add_dependencies(${_rexglue_project_name}_recompiled ${_rexglue_project_name}_codegen)
+    endif ()
   endif ()
   if (TARGET ${_rexglue_project_name}_recompiled)
     target_link_libraries(${target_name} PRIVATE ${_rexglue_project_name}_recompiled)
   endif ()
   # The host depends on it too, so a tree that has never run codegen generates it.
-  add_dependencies(${target_name} ${_rexglue_project_name}_codegen)
+  if (TARGET ${_rexglue_project_name}_codegen)
+    add_dependencies(${target_name} ${_rexglue_project_name}_codegen)
+  endif ()
   target_include_directories(
     ${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src
                            ${REXGLUE_ENTRYPOINT_INCLUDE_DIR}

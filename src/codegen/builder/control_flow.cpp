@@ -151,6 +151,11 @@ bool Build<PPC_INST_BCTR>(BuilderContext& ctx) {
           if (auto* target_fn = ctx.GetGraph().GetFunction(label)) {
             const std::string name = target_fn->GetSymbol(ctx.emit_ctx.config.variant);
             ctx.emit_ctx.Reference(name);
+            if (target_fn->IsRegisterSharing() && ctx.HasRegistersToShare()) {
+              ctx.EmitJumpSharingRegisters(std::format("{}(ctx, base);", name), "\t\t");
+              ctx.Println("\t\treturn;");
+              break;
+            }
             if (ctx.CanTailCall()) {
               ctx.Println("\t\tREX_MUSTTAIL return {}(ctx, base);", name);
               break;
@@ -181,8 +186,13 @@ bool Build<PPC_INST_BCTR>(BuilderContext& ctx) {
 
     ctx.ResetJumpTable();
   } else {
-    if (ctx.CanTailCall()) {
-      ctx.Println("\tREX_TAIL_INDIRECT_FUNC({}.u32);", ctx.CTR());
+    // The target may be a fragment split off this very function, which reads its registers from ctx
+    const std::string ctr = ctx.CTR();
+    if (ctx.NeedsSharingOnIndirectJump()) {
+      ctx.EmitJumpSharingRegisters(std::format("REX_CALL_INDIRECT_FUNC({}.u32);", ctr), "\t");
+      ctx.Println("\treturn;");
+    } else if (ctx.CanTailCall()) {
+      ctx.Println("\tREX_TAIL_INDIRECT_FUNC({}.u32);", ctr);
     } else {
       ctx.Println("\tREX_CALL_INDIRECT_FUNC({}.u32);", ctx.CTR());
       ctx.Println("\treturn;");
@@ -203,7 +213,11 @@ bool Build<PPC_INST_BCTRL>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_BNECTR>(BuilderContext& ctx) {
   ctx.Println("\tif (!{}.eq) {{", ctx.CR(ctx.insn.operands[0]));
-  ctx.Println("\t\tREX_CALL_INDIRECT_FUNC({}.u32);", ctx.CTR());
+  const std::string ctr = ctx.CTR();
+  if (ctx.NeedsSharingOnIndirectJump())
+    ctx.EmitJumpSharingRegisters(std::format("REX_CALL_INDIRECT_FUNC({}.u32);", ctr), "\t\t");
+  else
+    ctx.Println("\t\tREX_CALL_INDIRECT_FUNC({}.u32);", ctr);
   ctx.Println("\t\treturn;");
   ctx.Println("\t}}");
   return true;

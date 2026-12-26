@@ -158,8 +158,7 @@ u32 XMASetLoopData_entry(MappedVoid context_ptr, GuestPtrT<XMA_LOOP_DATA> loop_d
 }
 
 u32 XMAGetInputBufferReadOffset_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_read_offset;
+  return XMA_CONTEXT_DATA::LoadWord(context_ptr, 2) & 0x03FFFFFF;
 }
 
 u32 XMASetInputBufferReadOffset_entry(MappedVoid context_ptr, u32 value) {
@@ -190,8 +189,7 @@ u32 XMASetInputBuffer0_entry(MappedVoid context_ptr, MappedVoid buffer, u32 pack
 }
 
 u32 XMAIsInputBuffer0Valid_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_0_valid;
+  return (XMA_CONTEXT_DATA::LoadWord(context_ptr, 0) >> 20) & 1;
 }
 
 u32 XMASetInputBuffer0Valid_entry(MappedVoid context_ptr) {
@@ -222,8 +220,7 @@ u32 XMASetInputBuffer1_entry(MappedVoid context_ptr, MappedVoid buffer, u32 pack
 }
 
 u32 XMAIsInputBuffer1Valid_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_1_valid;
+  return (XMA_CONTEXT_DATA::LoadWord(context_ptr, 0) >> 21) & 1;
 }
 
 u32 XMASetInputBuffer1Valid_entry(MappedVoid context_ptr) {
@@ -235,8 +232,7 @@ u32 XMASetInputBuffer1Valid_entry(MappedVoid context_ptr) {
 }
 
 u32 XMAIsOutputBufferValid_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_valid;
+  return XMA_CONTEXT_DATA::LoadWord(context_ptr, 1) >> 31;
 }
 
 u32 XMASetOutputBufferValid_entry(MappedVoid context_ptr) {
@@ -248,8 +244,7 @@ u32 XMASetOutputBufferValid_entry(MappedVoid context_ptr) {
 }
 
 u32 XMAGetOutputBufferReadOffset_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_read_offset;
+  return XMA_CONTEXT_DATA::LoadWord(context_ptr, 9) & 0x1F;
 }
 
 u32 XMASetOutputBufferReadOffset_entry(MappedVoid context_ptr, u32 value) {
@@ -261,13 +256,11 @@ u32 XMASetOutputBufferReadOffset_entry(MappedVoid context_ptr, u32 value) {
 }
 
 u32 XMAGetOutputBufferWriteOffset_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_write_offset;
+  return XMA_CONTEXT_DATA::LoadWord(context_ptr, 0) >> 27;
 }
 
 u32 XMAGetPacketMetadata_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.packet_metadata;
+  return (XMA_CONTEXT_DATA::LoadWord(context_ptr, 4) >> 26) & 0x1F;
 }
 
 u32 XMAEnableContext_entry(MappedVoid context_ptr) {

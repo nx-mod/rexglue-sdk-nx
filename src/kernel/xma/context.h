@@ -106,14 +106,34 @@ struct XMA_CONTEXT_DATA {
 
   u32 unk_dwords_10_15[6];
 
-  explicit XMA_CONTEXT_DATA(const void* ptr) {
-    memory::copy_and_swap(reinterpret_cast<u32*>(this), reinterpret_cast<const u32*>(ptr),
-                          sizeof(XMA_CONTEXT_DATA) / 4);
+  /**
+   * Reads one word of a guest context. The title polls the context while the decoder writes PCM, so
+   * the load also acquires the samples that an index or a valid bit announces.
+   */
+  static u32 LoadWord(const void* ptr, size_t index) {
+    auto* words = const_cast<u32*>(static_cast<const u32*>(ptr));
+    return std::byteswap(std::atomic_ref<u32>(words[index]).load(std::memory_order_acquire));
   }
 
+  explicit XMA_CONTEXT_DATA(const void* ptr) {
+    auto* words = reinterpret_cast<u32*>(this);
+    for (size_t i = 0; i < sizeof(XMA_CONTEXT_DATA) / 4; ++i) {
+      words[i] = LoadWord(ptr, i);
+    }
+  }
+
+  /**
+   * Writes the context, the addresses and offsets before the valid bits and the write index. This is
+   * no atomic snapshot of the 64 bytes, a new configuration still needs the context disabled.
+   */
   void Store(void* ptr) {
-    memory::copy_and_swap(reinterpret_cast<u32*>(ptr), reinterpret_cast<const u32*>(this),
-                          sizeof(XMA_CONTEXT_DATA) / 4);
+    auto* dest = static_cast<u32*>(ptr);
+    const auto* words = reinterpret_cast<const u32*>(this);
+    for (size_t i = 2; i < sizeof(XMA_CONTEXT_DATA) / 4; ++i) {
+      std::atomic_ref<u32>(dest[i]).store(std::byteswap(words[i]), std::memory_order_relaxed);
+    }
+    std::atomic_ref<u32>(dest[1]).store(std::byteswap(words[1]), std::memory_order_release);
+    std::atomic_ref<u32>(dest[0]).store(std::byteswap(words[0]), std::memory_order_release);
   }
 
   /** Takes the five loop fields from the title's loop data, every other field keeps its value. */
@@ -185,14 +205,6 @@ class XMAContext {
   static const u32 kMaxFrameSizeInBits = 0x4000 - kBitsPerPacketHeader;
 
   /**
-   * Start padding the bitstream declares, which the xmaframes decoder emits as output.
-   * Uncorrected, each loop wrap loses its final 192 samples.
-   */
-  static const u32 kDecoderStartPadding = 192;
-  static_assert(kDecoderStartPadding < kSamplesPerFrame,
-                "start padding must fit inside 1 decoded frame");
-
-  /**
    * Reports whether the read offset sits on the loop end. A loop end below the packet header means
    * the stream has none.
    *
@@ -245,15 +257,18 @@ class XMAContext {
   const u8* GetNextPacket(XMA_CONTEXT_DATA* data, u32 next_packet_index,
                           u32 current_input_packet_count) const;
   u32 GetNextPacketReadOffset(u8* buffer, u32 next_packet_index, u32 current_input_packet_count);
+  /** Moves to the first packet with a new frame at or after an index, over both input buffers. */
+  void AdvanceInputPacket(XMA_CONTEXT_DATA* data, u32 next_packet_index);
   u8* GetCurrentInputBuffer(XMA_CONTEXT_DATA* data) const;
 
   /**
-   * Decodes the stream. The decoder emits the start padding as output, so each block is realigned
-   * by carrying the tail of the previous decoded block into the head of the next one.
+   * Decodes the next frame. The whole block is delivered, start padding included, as titles discard
+   * it themselves. Holding a tail back until the next frame loses the last block of a sound.
    *
    * @param data The context data.
    */
   void Decode(XMA_CONTEXT_DATA* data);
+  /** Writes decoded subframes and returns how many, 0 when they have to wait for free space. */
   u8 Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
   void UpdateLoopStatus(XMA_CONTEXT_DATA* data);
   void ClearLocked(XMA_CONTEXT_DATA* data);
@@ -299,26 +314,14 @@ class XMAContext {
   std::array<u8, size_t{kBytesPerPacketData} * 2> input_buffer_;
   /** First byte holds the bit offset */
   std::array<u8, 1 + 4096> xma_frame_;
-  /** Realigned output frame built from carry_frame_ and decoded_frame_, up to two channels. */
+  /** Decoded output frame, up to two channels. */
   std::array<u8, size_t{kBytesPerFrameChannel} * 2> raw_frame_;
-  /** Freshly decoded block, before start padding realignment */
-  std::array<u8, size_t{kBytesPerFrameChannel} * 2> decoded_frame_;
-  /** Tail of the previous decoded block, awaiting the next block padding head */
-  std::array<u8, size_t{kBytesPerFrameChannel} * 2> carry_frame_;
 
   i32 remaining_subframe_blocks_in_output_buffer_ = 0;
   u8 current_frame_remaining_subframes_ = 0;
 
   u8 loop_frame_output_limit_ = 0;
   bool loop_start_skip_pending_ = false;
-
-  bool carry_valid_ = false;
-  /**
-   * Pending limit and skip belong to the frame being assembled,
-   * so they apply one decode after the frame they belong to.
-   */
-  u8 pending_output_limit_ = 0;
-  u8 pending_start_skip_ = 0;
 };
 
 }  // namespace rex::kernel

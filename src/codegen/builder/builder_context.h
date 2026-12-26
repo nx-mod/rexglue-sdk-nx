@@ -43,6 +43,7 @@ struct RecompilerLocalVariables {
   bool ctr{};
   bool xer{};
   bool reserved{};
+  bool reserved_address{};
   bool cr[8]{};
   bool r[32]{};
   bool f[32]{};
@@ -159,6 +160,9 @@ struct BuilderContext {
   /** Returns the reservation register expression that lwarx and stwcx use. */
   const char* Reserved();
 
+  /** Returns the expression of the address the reservation is on. */
+  const char* ReservedAddress();
+
   const char* Temp();
 
   const char* VTemp();
@@ -222,6 +226,26 @@ struct BuilderContext {
   void EmitFunctionCall(u32 address);
 
   void EmitCallToFunction(const FunctionNode& target_fn);
+
+  /**
+   * Emits a jump out of the function to a target that may read this function's live registers from
+   * ctx, as a fragment split off this function does (share_registers). The registers localized so
+   * far go into ctx for the call and ctx is put back after it, because a register sharing function
+   * higher up the stack keeps its own registers there.
+   *
+   * @param call The statement that makes the call.
+   * @param indent The leading tabs of the emitted lines.
+   */
+  void EmitJumpSharingRegisters(std::string_view call, std::string_view indent);
+
+  /**
+   * Reports whether an indirect jump out of the function has to share registers. A function with no
+   * localized non volatile has no frame a fragment could belong to and keeps its tail call.
+   */
+  bool NeedsSharingOnIndirectJump() const;
+
+  /** Reports whether this function has registers in locals that a fragment of it would need. */
+  bool HasRegistersToShare() const;
 
   /**
    * Reports whether a jump out of the function can be a tail call. SEH scopes, a hook after the

@@ -308,22 +308,24 @@ void EmitPrint(std::string& out, std::format_string<Args...> fmt, Args&&... args
 }
 
 /**
- * Builds one assignment per localized nonvolatile, from the locals into ctx or back. The localized
- * r0, r11 and r12 go into ctx only, since a register-sharing callee reads them and they are
- * volatile.
+ * Builds the lines that copy every localized nonvolatile into ctx, or back and out of it. ctx gets
+ * its own values again after the call: a register sharing function higher up the stack keeps its
+ * registers there. The localized r0, r11 and r12 go into ctx only, since a register-sharing callee
+ * reads them and they are volatile.
  */
 std::string RegisterSyncLines(const RecompilerLocalVariables& locals, bool to_ctx) {
   std::string lines;
   auto copy = [&](const std::string& name) {
     if (to_ctx)
-      EmitPrintln(lines, "\tctx.{0} = {0};", name);
+      EmitPrintln(lines, "\tconst auto s_{0} = ctx.{0}; ctx.{0} = {0};", name);
     else
-      EmitPrintln(lines, "\t{0} = ctx.{0};", name);
+      EmitPrintln(lines, "\t{0} = ctx.{0}; ctx.{0} = s_{0};", name);
   };
   if (to_ctx) {
+    lines += "\t{\n";
     for (size_t i : {0, 11, 12}) {
       if (locals.r[i])
-        copy(std::format("r{}", i));
+        EmitPrintln(lines, "\tctx.r{0} = r{0};", i);
     }
   }
   for (size_t i = 14; i < 32; ++i) {
@@ -342,6 +344,8 @@ std::string RegisterSyncLines(const RecompilerLocalVariables& locals, bool to_ct
     if (locals.cr[i])
       copy(std::format("cr{}", i));
   }
+  if (!to_ctx)
+    lines += "\t}\n";
   return lines;
 }
 
@@ -798,6 +802,8 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
     EmitPrintln(out, "\tPPCXERRegister xer{{}};");
   if (local_variables.reserved)
     EmitPrintln(out, "\tPPCRegister reserved{{}};");
+  if (local_variables.reserved_address)
+    EmitPrintln(out, "\tu64 reserved_address = ~u64(0);");
 
   for (size_t i = 0; i < 8; i++) {
     if (local_variables.cr[i])

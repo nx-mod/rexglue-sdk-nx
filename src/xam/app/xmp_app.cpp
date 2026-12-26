@@ -10,6 +10,9 @@
  */
 
 #include "xam/app/xam_apps.h"
+
+#include <chrono>
+
 #include <rex/logging/log_category.h>
 #include "xam/categories.h"
 #include <rex/kernel/object/kernel_thread.h>
@@ -29,6 +32,23 @@ namespace apps {
 using namespace rex::kernel;
 
 namespace {
+
+/**
+ * Reports whether the calling thread polls in a tight loop, more than 8 calls within 16 ms. A game
+ * loop that asks a few times a frame does not, and a sleep on each of its calls costs frame time.
+ */
+bool IsTightPoll() {
+  constexpr auto kWindow = std::chrono::milliseconds(16);
+  constexpr u32 kCallsPerWindow = 8;
+  thread_local std::chrono::steady_clock::time_point window_start;
+  thread_local u32 calls = 0;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - window_start >= kWindow) {
+    window_start = now;
+    calls = 0;
+  }
+  return ++calls > kCallsPerWindow;
+}
 
 struct XMP_SONG_IN {
   be_u32 file_path;
@@ -75,8 +95,8 @@ XMPApp::XMPApp(const XAMKernelInterfaces& title)
       next_song_handle_(1) {}
 
 kernel::X_HRESULT XMPApp::XMPGetStatus(u32 state_ptr) {
-  if (!CurrentTitle().threads.GetCallingThread()->IsMainThread()) {
-    // Titles poll this in a loop, the delay keeps them from starving other threads.
+  if (!CurrentTitle().threads.GetCallingThread()->IsMainThread() && IsTightPoll()) {
+    // The delay keeps a title that polls this in a loop from starving other threads.
     CurrentTitle().threads.SleepCurrentThread(std::chrono::milliseconds(1));
   }
 
@@ -418,14 +438,20 @@ kernel::X_HRESULT XMPApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       }* args = membase_.TranslateVirtual<decltype(args)>(buffer_ptr);
       REX_STATIC_ASSERT_SIZE(decltype(*args), 12);
 
-      REX_ASSERT((args->xmp_client == 0x00000002 && args->controller == 0x00000000) ||
+      // XMPRestoreBackgroundMusic sends (2, 4, 0)
+      REX_ASSERT((args->xmp_client == 0x00000002 &&
+                  (args->controller == 0x00000000 || args->controller == 0x00000004)) ||
                  (args->xmp_client == 0x00000000 && args->controller == 0x00000001));
       REXXAM_DEBUG("XMPSetPlaybackController({:08X}, {:08X})", static_cast<u32>(args->controller),
                    static_cast<u32>(args->playback_client));
 
       playback_client_ = static_cast<PlaybackClient>(static_cast<u32>(args->playback_client));
+      // The parameter says whether the title may play its own music, as XMPTitleHasPlaybackControl.
+      // There is no system player here, so it may unless that player is the one playing.
+      const bool title_has_control =
+          playback_client_ == PlaybackClient::kTitle || state_ != State::kPlaying;
       CurrentTitle().notifier.BroadcastNotification(kMsgPlaybackControllerChanged,
-                                                    !args->playback_client);
+                                                    title_has_control ? 1u : 0u);
       return kernel::X_E_SUCCESS;
     }
     case 0x0007001B: {

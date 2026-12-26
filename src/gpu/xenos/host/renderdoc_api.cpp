@@ -11,14 +11,16 @@
 
 #include <rex/logging/log_category.h>
 #include <rex/platform.h>
+#if !REX_PLATFORM_SWITCH
 #include "gpu/xenos/host/library_name.h"
+#endif
 #include "gpu/xenos/host/renderdoc_api.h"
 
 namespace rex {
 namespace gpu {
 
 std::unique_ptr<RenderDocAPI> RenderDocAPI::CreateIfConnected() {
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_SWITCH
   return nullptr;
 #else
   auto renderdoc_api = std::make_unique<RenderDocAPI>(Key{});

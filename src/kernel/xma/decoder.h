@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <queue>
@@ -119,6 +120,8 @@ class XMADecoder {
 
   static const u32 kContextCount = 320;
   XMAContext contexts_[kContextCount];
+  /** Contexts a kick enabled and the worker has not reached yet, one bit each. */
+  std::array<std::atomic<u32>, kContextCount / 32> pending_{};
   BitMap context_bitmap_;
 
   u32 context_data_first_ptr_ = 0;

@@ -74,6 +74,13 @@ extern const rex::ppc::PPCCallUsage kPPCCallUsage[];{% endif %}
     REX_MUSTTAIL return __imp__##name(ctx, base);                                   \
   }                                                                                 \
   REX_RECOMPILED_CODE_SECTION extern "C" void __imp__##name([[maybe_unused]] PPCContext& __restrict ctx, u8* base)
+#elif defined(__GNUC__) && !defined(__clang__)
+// GCC drops attributes placed before extern "C" without a word, and the link then lacks every weak
+// name. After the declarator it emits both names.
+#define DEFINE_REX_FUNC(name)                                       \
+  extern "C" REX_FUNC(name)                                         \
+      __attribute__((alias("__imp__" #name), weak, noinline));      \
+  REX_RECOMPILED_CODE_SECTION REX_EXTERN(__imp__##name)
 #else
 #define DEFINE_REX_FUNC(name)                                       \
   __attribute__((alias("__imp__" #name)))                           \

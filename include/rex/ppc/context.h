@@ -242,6 +242,8 @@ struct FPSCRRegister {
    * exception masked.
    */
   u32 csr = FPSCRPlatform::kExceptionsMasked;
+  /** Bits other than the rounding mode as the guest last wrote them. The host never sees them. */
+  u32 guest_bits = 0;
 
   /** Host access to the floating point control word. */
   using Platform = FPSCRPlatform;
@@ -296,19 +298,22 @@ struct FPSCRRegister {
   /**
    * Reads the host control word into csr.
    *
-   * @return The guest rounding mode matching the host rounding mode.
+   * @return The guest rounding mode matching the host rounding mode, with guest_bits.
    */
   u32 LoadFromHost() noexcept {
     csr = GetCSR();
-    return Platform::kHostToGuest[(csr & kRoundMaskVal) >> kRoundShift];
+    return guest_bits |
+           static_cast<u32>(Platform::kHostToGuest[(csr & kRoundMaskVal) >> kRoundShift]);
   }
 
   /**
    * Sets the host rounding mode from a guest rounding mode and writes csr to the host.
    *
-   * @param value The guest rounding mode, one of the kRound constants.
+   * @param value The guest FPSCR word. Its low bits are the rounding mode, one of the kRound
+   *              constants, and the rest is kept in guest_bits.
    */
   void StoreToHost(u32 value) noexcept {
+    guest_bits = value & ~kRoundMask;
     csr &= ~kRoundMaskVal;
     csr |= Platform::kGuestToHost[value & kRoundMask];
     SetCSR(csr);
@@ -442,6 +447,8 @@ struct alignas(0x40) PPCContext {
   PPCXERRegister xer; /**< Fixed point exception register. */
   /** Value loaded by the last load reserved, which the paired store conditional compares. */
   PPCRegister reserved;
+  /** Address the last load reserved took, all ones while no reservation is held. */
+  u64 reserved_address = ~u64(0);
   /** Machine state register, initially 0x200A000, mtmsrd writes only the bits under 0x8002. */
   u32 msr = 0x200A000;
   PPCCRRegister cr0; /**< Condition register field 0, CR bits 0 to 3. */

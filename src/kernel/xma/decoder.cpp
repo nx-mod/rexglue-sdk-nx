@@ -25,6 +25,9 @@
 #include <rex/kernel/runtime_settings.h>
 #include <rex/platform/sync.h>
 #include "kernel/settings_access.h"
+#if REX_PLATFORM_SWITCH
+#include "base/switch/threading_switch.h"
+#endif
 
 extern "C" {
 #include "libavutil/log.h"
@@ -100,8 +103,27 @@ X_STATUS XMADecoder::Setup() {
 }
 
 void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
+#if REX_PLATFORM_SWITCH
+  RexSwitchSetCurrentThreadPriority(REX_SWITCH_PRIO_AUDIO);
+#endif
   while (!stop.stop_requested()) {
     bool did_work = false;
+    // The contexts just kicked, without a pass over every one. The full pass below is for contexts
+    // enabled without a mark.
+    for (u32 word = 0; word < pending_.size(); ++word) {
+      for (u32 bits = pending_[word].exchange(0, std::memory_order_acquire); bits;
+           bits &= bits - 1) {
+        XMAContext& context = contexts_[word * 32 + std::countr_zero(bits)];
+        if (context.Work()) {
+          context.SignalWorkDone();
+          REX_PERF_INC("xma_frames_decoded");
+          did_work = true;
+        }
+      }
+    }
+    if (did_work && !paused_) {
+      continue;
+    }
     for (u32 n = 0; n < kContextCount && !stop.stop_requested(); n++) {
       XMAContext& context = contexts_[n];
       bool worked = context.Work();
@@ -257,6 +279,13 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
         context.Enable();
       }
     }
+#if REX_PLATFORM_SWITCH
+    // The worker decodes. It runs above every title thread, so it starts at once, while the title
+    // thread that kicks can be preempted by the GPU thread in the middle of a decode.
+    pending_[r - XMARegister::Context0Kick].fetch_or(kicked_value, std::memory_order_release);
+    work_event_->Set();
+    return;
+#endif
     // Decode inline, a worker sweep would stall the audio thread 50 to 100ms in kick bursts.
     for (int i = 0; kicked_value && i < 32; ++i, kicked_value >>= 1) {
       if (kicked_value & 1) {

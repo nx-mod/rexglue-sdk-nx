@@ -18,6 +18,7 @@
 
 #include <format>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <rex/chrono.h>
@@ -47,6 +48,9 @@
 #include "kernel/kernel_pool.h"
 #include "kernel/settings_access.h"
 #include "kernel/title_state.h"
+#if REX_PLATFORM_SWITCH
+#include "base/switch/threading_switch.h"
+#endif
 
 namespace rex::kernel {
 
@@ -352,6 +356,28 @@ void KernelThread::FreeStack() {
   stack_limit_ = 0;
 }
 
+#if REX_PLATFORM_SWITCH
+namespace {
+
+/**
+ * Chooses the Horizon priority of a thread, where a lower number is more urgent.
+ *
+ * Horizon only time slices threads at 0x3B. At any other priority a thread that never blocks keeps
+ * its core from every thread of the same or lower priority. Recompiled guest code spins often, so
+ * guest threads run at 0x3B and the host's own threads above it, audio first.
+ *
+ * @param name The name the thread had before Create. It may have the handle appended.
+ */
+int SwitchPriorityFor(bool guest_thread, std::string_view name) {
+  if (guest_thread) {
+    return REX_SWITCH_PRIO_GUEST;
+  }
+  return name.starts_with("Audio Worker") ? REX_SWITCH_PRIO_AUDIO : REX_SWITCH_PRIO_PRESENT;
+}
+
+}  // namespace
+#endif
+
 /**
  * Allocates the stack, TLS and thread state block and creates the suspended host thread.
  *
@@ -473,6 +499,9 @@ X_STATUS KernelThread::Create() {
       return;
     }
     rex::InitializeSEHThread();
+#if REX_PLATFORM_SWITCH
+    RexSwitchSetCurrentThreadPriority(SwitchPriorityFor(guest_thread_, thread_name_));
+#endif
     kernel::ThreadState::Bind(thread_state_.get());
 
     rex::platform::SetCallerThreadID(GetHandle());
@@ -510,9 +539,12 @@ X_STATUS KernelThread::Create() {
     SetName(std::format("XThread{:04X}", thread_->GetSystemID()));
   }
 
+#if !REX_PLATFORM_SWITCH
+  // On the Switch SwitchPriorityFor decides
   if (creation_params_.creation_flags & 0x60) {
     thread_->SetPriority(creation_params_.creation_flags & 0x20 ? 1 : 0);
   }
+#endif
 
   SetActiveCPU(cpu_index);
 

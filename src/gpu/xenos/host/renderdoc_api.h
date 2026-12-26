@@ -19,7 +19,7 @@
 
 #include "gpu/xenos/xenos_export.h"
 
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_SWITCH
 struct RENDERDOC_API_1_0_0;
 #else
 #include <renderdoc_app.h>

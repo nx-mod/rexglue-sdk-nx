@@ -16,8 +16,9 @@
 
 namespace rex::kernel::shim {
 
+// A game's own block copy hooked here can get overlapping ranges, which its forward copy handles
 REX_SHIM_FN(memcpy, void*, void* dst, const void* src, u32 n) {
-  return std::memcpy(dst, src, n);
+  return std::memmove(dst, src, n);
 }
 
 REX_SHIM_FN(memmove, void*, void* dst, const void* src, u32 n) {

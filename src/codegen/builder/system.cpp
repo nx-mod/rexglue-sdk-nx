@@ -89,8 +89,9 @@ bool Build<PPC_INST_EIEIO>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_DB16CYC>(BuilderContext& ctx) {
-  // Xenon 16 cycle delay hint, no effect in recompiled code
-  (void)ctx;
+  // The Xenon's 16 cycle delay hint, which games build their busy waits around. Without a pause those loops
+  // spin flat out and starve the other threads of the core.
+  ctx.Println("\tsimde_mm_pause();");
   return true;
 }
 

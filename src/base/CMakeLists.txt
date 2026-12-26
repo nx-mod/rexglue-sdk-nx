@@ -191,8 +191,9 @@ target_compile_definitions(rexbase PUBLIC "IMGUI_USER_CONFIG=\"rex/ui/imgui_conf
 target_include_directories(rexbase PUBLIC $<BUILD_INTERFACE:${REXGLUE_IMGUI_DIR}>)
 target_include_directories(rexbase SYSTEM PRIVATE ${REXGLUE_ROOT}/thirdparty/stb)
 target_sources(rexbase PRIVATE $<TARGET_OBJECTS:zstd-decompress>)
+# Before the toolchain's own folders, devkitPro's portlibs have an older zstd.h
 target_include_directories(
-  rexbase SYSTEM PRIVATE $<TARGET_PROPERTY:zstd-decompress,INTERFACE_INCLUDE_DIRECTORIES>
+  rexbase BEFORE PRIVATE $<TARGET_PROPERTY:zstd-decompress,INTERFACE_INCLUDE_DIRECTORIES>
 )
 target_compile_definitions(
   rexbase PRIVATE $<TARGET_PROPERTY:zstd-decompress,INTERFACE_COMPILE_DEFINITIONS>

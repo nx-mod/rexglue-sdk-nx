@@ -275,10 +275,27 @@ inline simde__m128i ShiftRightBits(simde__m128i a, simde__m128i b) {
 /**
  * Shifts the whole 128 bit vector left (vsl) by the low 3 bits of b.
  *
- * @param b The shift count source, read from byte 15 which is byte 0 in big endian.
+ * The hardware shifts each byte by its own count and takes the bits of the next guest byte. That is
+ * a 128 bit shift when every count is the same, which is the usual case.
+ *
+ * @param b The shift count of each byte.
  */
 inline simde__m128i ShiftLeftBits(simde__m128i a, simde__m128i b) {
-  int shift = simde_mm_extract_epi8(b, 15) & 0x7;
+  const simde__m128i counts = simde_mm_and_si128(b, simde_mm_set1_epi8(0x7));
+  if (simde_mm_movemask_epi8(simde_mm_cmpeq_epi8(
+          counts, simde_mm_shuffle_epi8(counts, simde_mm_setzero_si128()))) != 0xFFFF) {
+    alignas(16) u8 src[16];
+    alignas(16) u8 count[16];
+    alignas(16) u8 dst[16];
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(src), a);
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(count), counts);
+    // Host byte j is guest byte 15 - j, so the next guest byte is host byte j - 1
+    for (int j = 0; j < 16; ++j) {
+      dst[j] = static_cast<u8>((src[j] << count[j]) | (j ? src[j - 1] >> (8 - count[j]) : 0));
+    }
+    return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(dst));
+  }
+  int shift = simde_mm_extract_epi8(counts, 0);
   if (shift == 0)
     return a;
 

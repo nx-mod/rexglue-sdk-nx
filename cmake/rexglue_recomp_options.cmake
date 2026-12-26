@@ -101,6 +101,12 @@ function (rexglue_recomp_options options_var optimized_var)
     list(APPEND options -fasynchronous-unwind-tables)
   endif ()
 
+  # The compile options of the SDK's own CMakeLists.txt do not reach the title's targets. Without
+  # -ffp-contract=off GCC fuses separate PPC multiplies and adds.
+  list(APPEND options -fno-strict-aliasing
+       $<IF:$<CXX_COMPILER_ID:GNU>,-ffp-contract=off,-ffp-model=strict>
+  )
+
   rexglue_recomp_declare_settings()
 
   set(optimized OFF)

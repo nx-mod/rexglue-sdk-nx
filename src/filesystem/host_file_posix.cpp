@@ -1,5 +1,6 @@
 #include "filesystem/host_file.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -133,11 +134,26 @@ Result<std::unique_ptr<HostFile>> HostFile::OpenExisting(const std::filesystem::
 }
 
 Result<size_t> HostFile::Read(u64 offset, std::span<u8> buffer) {
-  const ssize_t count = pread(native_, buffer.data(), buffer.size(), static_cast<off_t>(offset));
-  if (count < 0) {
-    return Err<size_t>(HostError("read", path_));
+  // A large read can come back short before the end of the file. The pieces also let other threads
+  // use the device in between.
+  constexpr size_t kMaxPiece = 4 * 1024 * 1024;
+  size_t total = 0;
+  while (total < buffer.size()) {
+    const ssize_t count = pread(native_, buffer.data() + total,
+                                std::min(kMaxPiece, buffer.size() - total),
+                                static_cast<off_t>(offset + total));
+    if (count < 0) {
+      if (total != 0) {
+        break;
+      }
+      return Err<size_t>(HostError("read", path_));
+    }
+    if (count == 0) {
+      break;
+    }
+    total += static_cast<size_t>(count);
   }
-  return static_cast<size_t>(count);
+  return total;
 }
 
 Result<size_t> HostFile::Write(u64 offset, std::span<const u8> buffer) {
