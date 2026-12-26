@@ -4683,10 +4683,10 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
          if (next) {
             bbDelay = MAX2(bbDelay, calcDelay(next, cycle));
          } else {
-            // When the outgoing BB is empty, make sure to set the number of
-            // stall counts needed by the instruction because we don't know the
-            // next instruction.
-            bbDelay = MAX2(bbDelay, targ->getLatency(insn));
+            // Patch 29: the outgoing BB is empty (UniformJoins leaves many), so the next instruction is not known here:
+            // wait for every result still on its way. The latency of this instruction alone is 6, and a predicate needs
+            // 13 before a branch or a predicated instruction reads it.
+            bbDelay = MAX2(bbDelay, score->getLatest() - cycle);
          }
       } else {
          // Wait until all dependencies are satisfied.

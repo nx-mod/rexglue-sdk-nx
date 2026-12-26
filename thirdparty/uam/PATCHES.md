@@ -239,6 +239,11 @@ process per shader.
    18's order puts such pairs together (a `MOV` before the `FFMA` that scales a texture coordinate). The flag is now set
    only when both instructions read the register through the same slot, and never across a barrier wait.
 
+29. **Waits before an empty block** (Halo 3, `mesa-imported/codegen/nv50_ir_emit_gm107.cpp`, `visit(BasicBlock *)`): when the
+   next block is empty, Mesa waits the last instruction's latency, 6 clocks; a predicate needs 13. `UniformJoins` empties
+   many blocks, so a comparison could end one and the branch on it start the block after: whole 4x8-pixel warps took the
+   wrong side (37 of 157 of Halo 3's pixel shaders had such a pair). It now waits for every result still on its way.
+
 Patches 8 to 26 come from fh1-nx (https://github.com/KazekiKitten/fh1-nx, GPL-3.0), which credits the ports they began in.
 
 PC-only test switches of the tool (environment; never read on the console): `UAM_SCHED` (the latencies), `UAM_SCHED_CHECK`,
