@@ -11,8 +11,8 @@ Run from the SDK root after cloning:  python tools/switch_setup.py
 import os, shutil, subprocess, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SUBMODULES = ["cli11", "fmt", "spdlog", "simde", "xxHash", "imgui",
-              "tomlplusplus", "utfcpp", "libmspack", "o1heap", "inja", "FFmpeg"]
+SUBMODULES = ["cli11", "excrypt", "FFmpeg", "imgui", "inja", "libmspack", "simde", "smol-v",
+              "spdlog", "tlsf", "tomlplusplus", "xxHash", "zstd"]
 # (url, commit, subfolder or '', dest under thirdparty/)
 DEKO3D = [
     ("https://github.com/KhronosGroup/SPIRV-Cross.git",

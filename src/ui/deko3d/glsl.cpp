@@ -306,7 +306,7 @@ GlslDeko SpirvAGlsl(std::span<const uint32_t> espirv, uint32_t especializacion, 
 
 uint32_t MascaraTraductor(bool vertices) {
   constexpr uint32_t kInvTamano = 1u << 9, kAlfa = (1u << 1) | (7u << 16);  // shader_common.glsl's SPEC_CONSTANT_*
-  return vertices ? kInvTamano | kSpecParche : kInvTamano | kAlfa | kSpecSinSignos;
+  return vertices ? kInvTamano | kSpecParche | kSpecAtributos : kInvTamano | kAlfa | kSpecSinSignos;
 }
 
 // The storage buffers a vertex shader reads at an index that is not r0.x untouched, one bit per binding.
@@ -350,6 +350,101 @@ static uint32_t VfCalculados(std::string_view texto, const GlslDeko& r) {
     }
   }
   return calculados;
+}
+
+// One "halo_vfetch_<slot>(vfIndice * <stride> + (<dword>), <format>u, <sign>u, <integer>u, <exponent>)" of the text.
+struct LecturaVf {
+  size_t desde = 0, hasta = 0;  // its place in the text
+  uint32_t enlace = 0, zancada = 0, formato = 0, signo = 0, entero = 0;
+  int32_t dword = 0, exponente = 0;
+  uint32_t ubicacion = 0;  // the attribute that replaces it
+};
+
+// The reads that hardware attributes can do, with their attributes in `r`. A buffer goes over with all its reads or
+// with none: the ones that stay keep the storage buffer.
+static std::vector<LecturaVf> LecturasPorAtributo(std::string_view texto, GlslDeko& r) {
+  std::vector<LecturaVf> lecturas;
+  uint32_t no = r.vf_calculados;
+  constexpr std::string_view kLlamada = "halo_vfetch_";
+  const size_t principal = texto.find("void main()");
+  if (principal == std::string_view::npos) return lecturas;
+  for (size_t at = texto.find(kLlamada, principal); at != std::string_view::npos; at = texto.find(kLlamada, at + 1)) {
+    unsigned slot = 0, zancada = 0, formato = 0, signo = 0, entero = 0;
+    int dword = 0, exponente = 0, largo = 0;
+    const std::string llamada(texto.substr(at, 96));
+    const int leidos = std::sscanf(llamada.c_str(), "halo_vfetch_%u(vfIndice * %u + (%d), %uu, %uu, %uu, %d)%n", &slot,
+                                   &zancada, &dword, &formato, &signo, &entero, &exponente, &largo);
+    for (uint32_t b = 0; b < 16 && leidos >= 1; ++b) {
+      if (!((r.buffers >> b) & 0x1) || r.slots_vf[b] != slot) continue;
+      static constexpr uint32_t kFormatos[] = {6, 7, 16, 17, 25, 26, 31, 32, 33, 34, 35, 36, 37, 38, 57};
+      if (leidos != 7 || !largo || zancada != r.zancada_vf[b] || !zancada || zancada > 255 || dword < 0 ||
+          uint32_t(dword) + 4 > 512 || std::find(std::begin(kFormatos), std::end(kFormatos), formato) == std::end(kFormatos)) {
+        no |= 1u << b;
+      } else {
+        lecturas.push_back({at, at + size_t(largo), b, zancada, formato, signo, entero, dword, exponente});
+      }
+    }
+  }
+  for (uint32_t b = 0; b < 16; ++b) {
+    if (!((r.buffers >> b) & 0x1) || ((no >> b) & 0x1)) continue;
+    std::vector<GlslDeko::AtributoVf> lista = r.atributos_vf;
+    bool alguna = false;
+    for (LecturaVf& l : lecturas) {
+      if (l.enlace != b) continue;
+      alguna = true;
+      // The formats the hardware decodes as the shader would; the others (packed normals, whole 32-bit integers, the
+      // signed fractions without a zero) come as they are.
+      const bool decodifica = l.formato != 16 && l.formato != 17 && (l.formato < 33 || l.formato > 35) &&
+                              ((l.signo & 3) != 3 || l.entero || l.formato >= 31);
+      const bool coma = l.formato == 31 || l.formato == 32 || l.formato >= 36;
+      const GlslDeko::AtributoVf a = {uint8_t(b),
+                                      uint8_t(decodifica ? l.formato : 0),
+                                      uint8_t(l.formato == 34 ? 2 : l.formato == 35 ? 4 : 1),
+                                      decodifica && !coma && (l.signo & 1),
+                                      decodifica && !coma && l.entero != 0,
+                                      uint32_t(l.dword) * 4};
+      const auto igual = [&](const GlslDeko::AtributoVf& o) {
+        return o.enlace == a.enlace && o.formato == a.formato && o.con_signo == a.con_signo && o.entero == a.entero &&
+               o.offset == a.offset && (a.formato || o.palabras == a.palabras);
+      };
+      const auto it = std::find_if(lista.begin(), lista.end(), igual);
+      l.ubicacion = uint32_t(it - lista.begin());
+      if (it == lista.end()) lista.push_back(a);
+    }
+    if (alguna && lista.size() <= 16) {
+      r.atributos_vf = std::move(lista);
+      r.buffers_atributos |= 1u << b;
+    }
+  }
+  std::erase_if(lecturas, [&](const LecturaVf& l) { return !((r.buffers_atributos >> l.enlace) & 0x1); });
+  return lecturas;
+}
+
+// `texto` with those reads as attributes.
+static std::string ConAtributos(std::string_view texto, const std::vector<LecturaVf>& lecturas, const GlslDeko& r) {
+  std::string s;
+  s.reserve(texto.size() + 1024);
+  size_t hecho = texto.find("void main()");
+  s += texto.substr(0, hecho);
+  for (size_t n = 0; n < r.atributos_vf.size(); ++n) {
+    s += "layout(location = " + std::to_string(n) + ") in " + (r.atributos_vf[n].formato ? "vec4" : "uvec4") + " xeAt" +
+         std::to_string(n) + ";\n";
+  }
+  for (const LecturaVf& l : lecturas) {
+    s += texto.substr(hecho, l.desde - hecho);
+    const std::string a = "xeAt" + std::to_string(l.ubicacion);
+    if (!r.atributos_vf[l.ubicacion].formato) {
+      s += "halo_vf_decodificar(" + a + ".x, " + a + ".y, " + a + ".z, " + a + ".w, " + std::to_string(l.formato) + "u, " +
+           std::to_string(l.signo) + "u, " + std::to_string(l.entero) + "u, " + std::to_string(l.exponente) + ")";
+    } else if (l.exponente) {
+      s += "(" + a + " * exp2(float(" + std::to_string(l.exponente) + ")))";
+    } else {
+      s += a;
+    }
+    hecho = l.hasta;
+  }
+  s += texto.substr(hecho);
+  return s;
 }
 
 GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especializacion, uint64_t firmadas) {
@@ -427,6 +522,14 @@ GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especia
     r.vf_calculados = VfCalculados(texto, r);
     for (uint32_t b = 0; b < 16; ++b) {
       if ((r.vf_calculados >> b) & 0x1) r.zancada_vf[b] = 0;
+    }
+  }
+  std::string con_atributos;
+  if (vertices && r.buffers) {
+    const std::vector<LecturaVf> lecturas = LecturasPorAtributo(texto, r);
+    if ((especializacion & kSpecAtributos) && !lecturas.empty()) {
+      con_atributos = ConAtributos(texto, lecturas, r);
+      texto = con_atributos;
     }
   }
   char cabecera[96];

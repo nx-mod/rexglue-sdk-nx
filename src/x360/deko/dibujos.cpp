@@ -12,11 +12,10 @@
 // that is not there yet draws with the one that keeps every interpolator, while the exact one compiles on the
 // worker; anything else missing is compiled on the spot and added to the cache, which is saved on the SD card.
 
-#include <rex/cvar.h>
-#include <rex/graphics/registers.h>
-#include <rex/graphics/xenos.h>
-#include <rex/logging.h>
-#include <rex/memory/utils.h>
+#include <rex/x360/deko/settings.h>
+#include <rex/xenos/register.h>
+#include <rex/x360/deko/log.h>
+#include <rex/memory/endian.h>
 
 // Inlined (same values as the library): the per-draw keys hash a few dozen bytes each, where an out-of-line call
 // costs more than the hash (see geometria.cpp).
@@ -24,6 +23,7 @@
 #include <xxhash.h>
 
 #include <algorithm>
+#include <format>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -40,100 +40,12 @@ extern "C" const char* RexSwitchLogDir(void);
 // The glow's bright pass variants (nfsmw_resplandor_cielo), made from the game's shader by tools/switch/dk_resplandor.py
 // and not distributed. Without them the setting keeps the game's shader, as in the Vulkan build.
 
-// The same settings as the Vulkan build's (nfsmw_nativo_dibujos.cpp): names, types and defaults.
-REXCVAR_DEFINE_BOOL(deko_sin_prueba_profundidad, false, "deko3d",
-                    "Diagnostic: every depth test passes (writes stay as the game asks)")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(deko_sin_estencil, false, "deko3d",
-                    "Diagnostic: stencil tests off (Halo 3's stencil is written through a colour view, not carried over yet)")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(nfsmw_nativo_inv_tamano_tex, true, "NFSMW",
-                    "Renderizador nativo (18/09, build 164): los shaders toman 1/tamano de textura de las "
-                    "constantes en vez de preguntarselo a la textura en cada muestreo con desplazamiento")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(nfsmw_nativo_pcf_barato, true, "NFSMW",
-                    "Renderizador nativo (20/09): un solo muestreo del mapa de sombras en vez del patron 3x3 a medio "
-                    "texel")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(nfsmw_nativo_sombras_sesgo_pendiente, 20, "NFSMW",
-                     "Renderizador nativo (25/09, build 181): desplazamiento de profundidad por pendiente en el mapa de "
-                     "sombras, en decimas (20 = 2,0). Quita el acne. Se cambia en marcha")
-    .range(0, 200);
-REXCVAR_DEFINE_INT32(nfsmw_nativo_sombras_sesgo_constante, 0, "NFSMW",
-                     "Renderizador nativo (25/09, build 181): desplazamiento de profundidad constante en el mapa de "
-                     "sombras, en miles de unidades de 24 bits (1 = 1000). 0 = sin constante. Se cambia en marcha")
-    .range(0, 1000);
-REXCVAR_DEFINE_BOOL(nfsmw_dk_diag_combinaciones, false, "NFSMW",
-                    "Diagnostico: una linea en stderr (logs/rex/rex_stderr.log, sobrevive al cierre) por cada "
-                    "combinacion nueva de shaders, mezcla y texturas de un dibujo. Para encontrar el dibujo de un "
-                    "fallo que se ve un momento (el cristal roto del final de la introduccion)")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(nfsmw_dk_diag_ps, -1, "NFSMW",
-                     "Diagnostico: para los dibujos de este pixel shader (su numero n de la biblioteca) con una textura "
-                     "de 512 o mas de ancho, vuelca 1 MB de la memoria de esa textura a logs/rex/ cada vez que su "
-                     "contenido cambia (12 como mucho) y escribe en stderr su umbral y funcion de alfa y sus constantes "
-                     "c0-c3. -1 = apagado")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(nfsmw_nativo_saltar_invisibles, true, "NFSMW",
-                    "Renderizador nativo (20/09): saltarse los dibujos que no pueden cambiar ni un pixel (mezcla que "
-                    "copia el destino, o prueba de alfa con la funcion NUNCA)");
-REXCVAR_DEFINE_BOOL(nfsmw_nativo_sin_desenfoque, true, "NFSMW",
-                    "Quitar el desenfoque radial de la composicion final. Son 7 de los 12 muestreos del "
-                    "unico cuadrilatero a pantalla completa del posproceso (1,5-2,0 ms reales). Se pierde "
-                    "el difuminado de los bordes al acelerar y con el NOS: la imagen queda mas nitida");
-REXCVAR_DEFINE_BOOL(deko_export_cpu, true, "deko3d",
-                    "Draws whose vertex shader writes guest memory (Halo 3's particles and water detail) run on the CPU, "
-                    "so the draws after them read what they wrote. false = on the GPU, a few frames late")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(deko_parches, true, "deko3d", "Triangle patches with adaptive tessellation (Halo 3's water). false = not drawn")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(deko_exponente_texturas, true, "deko3d",
-                    "The power of two by which a texture's fetch constant scales what is read (exp_adjust), as on the "
-                    "Xbox 360. Needs deko_sin_codigo_de_signos")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(deko_sin_codigo_de_signos, true, "deko3d",
-                    "Pixel shaders with the signed-texture code only for the draw's textures that have signs: the same "
-                    "image, about half the code in the dearest shaders. false = the general version always");
-REXCVAR_DEFINE_BOOL(nfsmw_nativo_z_temprana, true, "NFSMW",
-                    "Renderizador nativo (20/09): en los dibujos que prueban la profundidad pero NO la "
-                    "escriben (humo, particulas, cristales, calcomanias), declarar EarlyFragmentTests en el "
-                    "pixel shader para que la GPU pruebe la profundidad ANTES de sombrear en vez de despues");
-REXCVAR_DEFINE_BOOL(nfsmw_nativo_cielo_aplazado, true, "NFSMW",
-                    "Renderizador nativo (22/09): aplazar el dibujo del cielo hasta despues de los opacos "
-                    "del mismo pase, en vez de dibujarlo el primero sobre un Z-buffer vacio. Es un solo "
-                    "dibujo opaco que prueba la profundidad y no la escribe, asi que la imagen es identica");
-REXCVAR_DEFINE_BOOL(nfsmw_dk_constantes_por_diferencias, true, "NFSMW",
-                    "deko3d: las constantes de los shaders se mandan por diferencias (solo los registros que cambiaron, "
-                    "dentro de la lista de comandos) en vez de copiar el bloque entero en cada dibujo. false = copiar")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(nfsmw_nativo_sin_ps_sin_color, true, "NFSMW",
-                    "Renderizador nativo (17/09, build 157): en los dibujos que no escriben ningun color, sin etapa de "
-                    "fragmentos si el pixel shader no puede descartar pixeles");
 // Defined in nfsmw_dk_destinos.cpp (the game hooks read them too).
-REXCVAR_DECLARE(bool, nfsmw_sombras_sin_vegetacion);
-REXCVAR_DECLARE(bool, nfsmw_dk_perfil_barrera);
-REXCVAR_DECLARE(bool, nfsmw_dk_perfil_variantes);
-REXCVAR_DECLARE(bool, nfsmw_nativo_ps_solo_alfa);
-REXCVAR_DECLARE(bool, deko_msaa_real);
-// deko3d only.
-REXCVAR_DEFINE_BOOL(deko_diagnostico_magenta, false, "deko3d",
-                    "Testing: every pixel shader writes opaque magenta to all its outputs, to see where the geometry "
-                    "lands whatever the shading does")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(deko_compilar_solo_en_fondo, false, "deko3d",
-                    "deko3d: no shader is compiled on the spot; a draw whose shader is not in the DKSH cache is skipped "
-                    "while the worker compiles it (Halo 3, with no offline cache)")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(nfsmw_dk_compilar_en_fondo, true, "NFSMW",
-                    "deko3d: la variante exacta de un vertex shader que no esta en la cache se compila en segundo "
-                    "plano; mientras, dibuja la que conserva todos los interpoladores. false = se compila en el acto")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::x360 {
 namespace {
 
-namespace gr = rex::graphics;
-namespace xenos = rex::graphics::xenos;
+namespace xenos = rex::xenos;
 
 constexpr uint32_t kSpecInvTamanoTex = uint32_t(1) << 9;
 constexpr uint32_t kSpecPcfBarato = uint32_t(1) << 15;
@@ -170,7 +82,7 @@ constexpr uint32_t kPalabraSignos = 128;
 uint32_t PalabraSignos(const uint32_t* fetch) {
   const uint32_t signos = (fetch[0] >> 2) & 0xFF;  // X, Y, Z, W: 0 unsigned, 1 signed, 2 biased, 3 gamma
   const uint32_t swizzle = (fetch[3] >> 1) & 0xFFF;  // three bits per output channel: 0-3 a component, else 0 or 1
-  static const bool con_exponente = REXCVAR_GET(deko_exponente_texturas);
+  static const bool con_exponente = rex::x360::GetDekoSettings().exponente_texturas.Get();
   const uint32_t exponente = con_exponente ? ((fetch[3] >> 13) & 0x3F) << 10 : 0;
   uint32_t modos = 0;
   for (uint32_t c = 0; c < 4; ++c) {
@@ -208,7 +120,7 @@ void IndicesDeParches(const uint8_t* datos, uint32_t parches, xenos::Endian orde
     for (uint32_t i = 0; i < 3; ++i) {
       uint32_t palabra;
       std::memcpy(&palabra, datos + (parche * 3 + i) * 4, 4);
-      const float factor = std::bit_cast<float>(xenos::GpuSwap(palabra, orden));
+      const float factor = std::bit_cast<float>(xenos::GPUSwap(palabra, orden));
       // One more than the register's level, as Xenia; a NaN takes the minimum.
       const float nivel = (factor > minimo ? std::min(factor, maximo) : minimo) + 1.0f;
       division[i] = std::clamp(int32_t(nivel + 0.5f), 1, 16);
@@ -408,11 +320,11 @@ void IndicesDe32(const uint8_t* datos, uint32_t cuenta, bool indices32, xenos::E
     if (indices32) {
       uint32_t crudo;
       std::memcpy(&crudo, datos + size_t(i) * 4, 4);
-      v = xenos::GpuSwap(crudo, orden) & 0xFFFFFF;
+      v = xenos::GPUSwap(crudo, orden) & 0xFFFFFF;
     } else {
       uint16_t crudo;
       std::memcpy(&crudo, datos + size_t(i) * 2, 2);
-      v = xenos::GpuSwap(crudo, orden);
+      v = xenos::GPUSwap(crudo, orden);
     }
     if (reinicio && v == indice_reinicio) {
       if constexpr (kEscribir) {
@@ -729,10 +641,10 @@ void RenderDk::AnotarPlano(const PeticionDibujo& p, const uint32_t* r, const Ent
     ++visor_bordes_;
     std::string c;
     for (const uint32_t i : {0u, 24u, 25u, 26u, 27u, 30u, 31u}) {
-      const uint32_t* k = r + gr::XE_GPU_REG_SHADER_CONSTANT_256_X + i * 4;
-      c += fmt::format(" {}({:.4g} {:.4g} {:.4g} {:.4g})", i, Flotante(k[0]), Flotante(k[1]), Flotante(k[2]), Flotante(k[3]));
+      const uint32_t* k = r + uint32_t(rex::xenos::Register::SHADER_CONSTANT_256_X) + i * 4;
+      c += std::format(" {}({:.4g} {:.4g} {:.4g} {:.4g})", i, Flotante(k[0]), Flotante(k[1]), Flotante(k[2]), Flotante(k[3]));
     }
-    REXLOG_INFO("[deko3d] borde del visor: fotograma {}{}", fotograma_, c);
+    REXLOG_CAT_INFO(rex::log::deko, "[deko3d] borde del visor: fotograma {}{}", fotograma_, c);
   }
   if (InfoDe(*p.vs).huella == kVsVisor && visor_fotogramas_ <= 5) {
     if (fotograma_ >= visor_siguiente_) {
@@ -785,18 +697,18 @@ void RenderDk::AnotarPlano(const PeticionDibujo& p, const uint32_t* r, const Ent
       if ((d0 & 0x3) != uint32_t(xenos::FetchConstantType::kVertex) || direccion + zancada * 4 > kMemoriaFisica) {
         break;
       }
-      texto += fmt::format(" | b{} v{}:", b, v);
+      texto += std::format(" | b{} v{}:", b, v);
       for (uint32_t d = 0; d < std::min(zancada, 8u); ++d) {
         uint32_t palabra;
-        std::memcpy(&palabra, memoria_->TranslatePhysical(uint32_t(direccion) + d * 4), 4);
-        texto += fmt::format(" {:.5g}", Flotante(xenos::GpuSwap(palabra, static_cast<xenos::Endian>(d1 & 0x3))));
+        std::memcpy(&palabra, memoria_.TranslatePhysical(uint32_t(direccion) + d * 4), 4);
+        texto += std::format(" {:.5g}", Flotante(xenos::GPUSwap(palabra, static_cast<xenos::Endian>(d1 & 0x3))));
       }
     }
   }
   texto += " | c";
   for (uint32_t i = 0; i < 4; ++i) {
-    const uint32_t* c = r + gr::XE_GPU_REG_SHADER_CONSTANT_256_X + i * 4;
-    texto += fmt::format(" ({:.4g} {:.4g} {:.4g} {:.4g})", Flotante(c[0]), Flotante(c[1]), Flotante(c[2]), Flotante(c[3]));
+    const uint32_t* c = r + uint32_t(rex::xenos::Register::SHADER_CONSTANT_256_X) + i * 4;
+    texto += std::format(" ({:.4g} {:.4g} {:.4g} {:.4g})", Flotante(c[0]), Flotante(c[1]), Flotante(c[2]), Flotante(c[3]));
   }
   // The vertex shader's constants that are not 0, and once its text and the pixel shader's, to follow the corners.
   if (!frontal || planos_frontal_ <= 4) {
@@ -804,14 +716,14 @@ void RenderDk::AnotarPlano(const PeticionDibujo& p, const uint32_t* r, const Ent
     for (uint32_t i = visor ? 19 : 0; i < (visor ? 33u : 256u); ++i) {
       const uint32_t* c = r + kRegConstantesVs + i * 4;
       if (c[0] | c[1] | c[2] | c[3]) {
-        texto += fmt::format(" {}({:.5g} {:.5g} {:.5g} {:.5g})", i, Flotante(c[0]), Flotante(c[1]), Flotante(c[2]),
+        texto += std::format(" {}({:.5g} {:.5g} {:.5g} {:.5g})", i, Flotante(c[0]), Flotante(c[1]), Flotante(c[2]),
                              Flotante(c[3]));
       }
     }
     for (const EntradaShader* e : {p.vs, &ps}) {
       if (!e->glsl.empty() && firmas_plano_texto_.insert(InfoDe(*e).huella).second) {
         const std::string ruta =
-            fmt::format("{}plano_{}_{:016X}.glsl", RexSwitchLogDir(), e->vertices ? "vs" : "ps", InfoDe(*e).huella);
+            std::format("{}plano_{}_{:016X}.glsl", RexSwitchLogDir(), e->vertices ? "vs" : "ps", InfoDe(*e).huella);
         if (FILE* f = std::fopen(ruta.c_str(), "wb")) {
           const size_t cuerpo = std::min(e->glsl.find("void main"), e->glsl.size());
           std::fwrite(e->glsl.data() + cuerpo, 1, e->glsl.size() - cuerpo, f);
@@ -820,14 +732,14 @@ void RenderDk::AnotarPlano(const PeticionDibujo& p, const uint32_t* r, const Ent
       }
     }
   }
-  REXLOG_INFO("[deko3d] plano{}: fotograma {} VS {:016X} PS {:016X} tipo {} x{} | centro {} modo {:08X} VTE {:03X} escala {} "
+  REXLOG_CAT_INFO(rex::log::deko, "[deko3d] plano{}: fotograma {} VS {:016X} PS {:016X} tipo {} x{} | centro {} modo {:08X} VTE {:03X} escala {} "
               "vista {:.6g} {:.6g} {:.6g} {:.6g} ndc {:.5g} {:.5g} {:.5g} {:.5g} | color {:08X} mascara {:X} mezcla {:08X} "
               "control {:08X} | textura {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}{}",
               visor ? " VISOR" : frontal ? " FRONTAL" : "", fotograma_, info.huella, InfoDe(ps).huella, tipo, elementos,
-              r[gr::XE_GPU_REG_PA_SU_VTX_CNTL] & 0x7, r[gr::XE_GPU_REG_PA_SU_SC_MODE_CNTL],
-              r[gr::XE_GPU_REG_PA_CL_VTE_CNTL] & 0xFFF, pase_escala_, viewport[0], viewport[1], viewport[2], viewport[3],
-              ndc[0], ndc[1], ndc[2], ndc[3], r[gr::XE_GPU_REG_RB_COLOR_INFO], r[gr::XE_GPU_REG_RB_COLOR_MASK] & 0xF,
-              r[gr::XE_GPU_REG_RB_BLENDCONTROL0], r[gr::XE_GPU_REG_RB_COLORCONTROL], textura[0], textura[1], textura[2],
+              r[uint32_t(rex::xenos::Register::PA_SU_VTX_CNTL)] & 0x7, r[uint32_t(rex::xenos::Register::PA_SU_SC_MODE_CNTL)],
+              r[uint32_t(rex::xenos::Register::PA_CL_VTE_CNTL)] & 0xFFF, pase_escala_, viewport[0], viewport[1], viewport[2], viewport[3],
+              ndc[0], ndc[1], ndc[2], ndc[3], r[uint32_t(rex::xenos::Register::RB_COLOR_INFO)], r[uint32_t(rex::xenos::Register::RB_COLOR_MASK)] & 0xF,
+              r[uint32_t(rex::xenos::Register::RB_BLENDCONTROL0)], r[uint32_t(rex::xenos::Register::RB_COLORCONTROL)], textura[0], textura[1], textura[2],
               textura[3], textura[4], textura[5], texto);
 }
 
@@ -837,13 +749,13 @@ void RenderDk::AnotarPlano(const PeticionDibujo& p, const uint32_t* r, const Ent
 
 uint32_t RenderDk::CalcularEncuadre(const uint32_t* r, uint32_t vte, bool sin_recorte, uint32_t modo_sc,
                                     float viewport[6], float ndc[4], DkScissor& tijera) {
-  float escala_x = (vte & 0x1) ? Flotante(r[gr::XE_GPU_REG_PA_CL_VPORT_XSCALE]) : 1.0f;
-  float centro_x = (vte & 0x2) ? Flotante(r[gr::XE_GPU_REG_PA_CL_VPORT_XOFFSET]) : 0.0f;
-  float escala_y = (vte & 0x4) ? Flotante(r[gr::XE_GPU_REG_PA_CL_VPORT_YSCALE]) : 1.0f;
-  float centro_y = (vte & 0x8) ? Flotante(r[gr::XE_GPU_REG_PA_CL_VPORT_YOFFSET]) : 0.0f;
-  const float escala_z = (vte & 0x10) ? Flotante(r[gr::XE_GPU_REG_PA_CL_VPORT_ZSCALE]) : 1.0f;
-  const float centro_z = (vte & 0x20) ? Flotante(r[gr::XE_GPU_REG_PA_CL_VPORT_ZOFFSET]) : 0.0f;
-  const uint32_t ventana = r[gr::XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+  float escala_x = (vte & 0x1) ? Flotante(r[uint32_t(rex::xenos::Register::PA_CL_VPORT_XSCALE)]) : 1.0f;
+  float centro_x = (vte & 0x2) ? Flotante(r[uint32_t(rex::xenos::Register::PA_CL_VPORT_XOFFSET)]) : 0.0f;
+  float escala_y = (vte & 0x4) ? Flotante(r[uint32_t(rex::xenos::Register::PA_CL_VPORT_YSCALE)]) : 1.0f;
+  float centro_y = (vte & 0x8) ? Flotante(r[uint32_t(rex::xenos::Register::PA_CL_VPORT_YOFFSET)]) : 0.0f;
+  const float escala_z = (vte & 0x10) ? Flotante(r[uint32_t(rex::xenos::Register::PA_CL_VPORT_ZSCALE)]) : 1.0f;
+  const float centro_z = (vte & 0x20) ? Flotante(r[uint32_t(rex::xenos::Register::PA_CL_VPORT_ZOFFSET)]) : 0.0f;
+  const uint32_t ventana = r[uint32_t(rex::xenos::Register::PA_SC_WINDOW_OFFSET)];
   const int32_t ventana_x = int32_t((ventana & 0x7FFF) << 17) >> 17;
   const int32_t ventana_y = int32_t(((ventana >> 16) & 0x7FFF) << 17) >> 17;
   if ((modo_sc >> 16) & 0x1) {
@@ -889,8 +801,8 @@ uint32_t RenderDk::CalcularEncuadre(const uint32_t* r, uint32_t vte, bool sin_re
   if (viewport[2] < 1.0f || std::abs(viewport[3]) < 1.0f) {
     return 1;
   }
-  const uint32_t tl = r[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL];
-  const uint32_t br = r[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
+  const uint32_t tl = r[uint32_t(rex::xenos::Register::PA_SC_WINDOW_SCISSOR_TL)];
+  const uint32_t br = r[uint32_t(rex::xenos::Register::PA_SC_WINDOW_SCISSOR_BR)];
   int32_t x0 = int32_t(tl & 0x3FFF), y0 = int32_t((tl >> 16) & 0x3FFF);
   int32_t x1 = int32_t(br & 0x3FFF), y1 = int32_t((br >> 16) & 0x3FFF);
   if (!((tl >> 31) & 0x1)) {
@@ -953,7 +865,7 @@ bool RenderDk::EmpezarPase(const uint64_t claves[5], uint32_t pitch) {
   }
   // Real 4x MSAA (CompaneraMs): a 4x pass draws into the companions, each packed from sample space first unless a
   // pending clear will cover it (done right after binding, on the companion).
-  static const bool msaa_real = REXCVAR_GET(deko_msaa_real);
+  static const bool msaa_real = rex::x360::GetDekoSettings().msaa_real.Get();
   std::array<ImagenDk*, 5> ms{};
   bool pase_ms = false;
   if (msaa_real && fs_ms_validos_) {
@@ -1206,12 +1118,12 @@ void RenderDk::CerrarFotogramaDeLaGuardiaDelCielo() {
   }
   if (cielo_guardia_max_ == 1 && cielo_guardia_con_uno_ >= kCieloFotogramasPrueba) {
     cielo_guardia_ = kCieloAplazando;
-    REXLOG_INFO("[deko3d] cielo: guardia SUPERADA ({} fotogramas con exactamente un domo, nunca dos); se aplaza el "
+    REXLOG_CAT_INFO(rex::log::deko, "[deko3d] cielo: guardia SUPERADA ({} fotogramas con exactamente un domo, nunca dos); se aplaza el "
                 "cielo de la escena a partir de ahora",
                 cielo_guardia_con_uno_);
   } else {
     cielo_guardia_ = kCieloDescartado;
-    REXLOG_WARN("[deko3d] cielo: guardia NO superada (maximo {} domos en un fotograma, {} de {} con uno); no se "
+    REXLOG_CAT_WARN(rex::log::deko, "[deko3d] cielo: guardia NO superada (maximo {} domos en un fotograma, {} de {} con uno); no se "
                 "aplaza nada",
                 cielo_guardia_max_, cielo_guardia_con_uno_, cielo_guardia_fotogramas_);
   }
@@ -1255,6 +1167,41 @@ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
       info.zancada_vf = g.zancada_vf;
       info.minimo_vf = g.minimo_vf;
       info.maximo_vf = g.maximo_vf;
+      if (!g.atributos_vf.empty() && entrada.elementos.empty()) {
+        info.buffers_atributos = g.buffers_atributos;
+        info.por_atributos = std::make_unique<EntradaVerticesDk>();
+        EntradaVerticesDk& e = *info.por_atributos;
+        std::array<uint32_t, 16> enlace_de{};
+        for (uint32_t b = 0; b < 16; ++b) {
+          if ((g.buffers_atributos >> b) & 0x1) {
+            enlace_de[b] = uint32_t(e.enlaces.size());
+            e.estado_bufers[e.enlaces.size()] = {g.zancada_vf[b] * 4, 0};
+            e.enlaces.push_back({g.slots_vf[b], g.zancada_vf[b] * 4});
+          }
+        }
+        e.n_atributos = uint32_t(g.atributos_vf.size());
+        for (uint32_t n = 0; n < e.n_atributos; ++n) {
+          const deko::GlslDeko::AtributoVf& a = g.atributos_vf[n];
+          DkVtxAttribState& s = e.atributos[n];
+          s = Ceros<DkVtxAttribState>();
+          s.bufferId = enlace_de[a.enlace];
+          s.offset = a.offset;
+          bool r11g11b10 = false;
+          DkVtxAttribSize tamano;
+          DkVtxAttribType tipo;
+          if (!a.formato) {
+            s.size = a.palabras == 1 ? DkVtxAttribSize_1x32 : a.palabras == 2 ? DkVtxAttribSize_2x32 : DkVtxAttribSize_4x32;
+            s.type = DkVtxAttribType_Uint;
+          } else if (!AtributoDe(a.formato, false, a.con_signo, a.entero, tamano, tipo, r11g11b10)) {
+            info.buffers_atributos = 0;
+            info.por_atributos.reset();
+            break;
+          } else {
+            s.size = tamano;
+            s.type = tipo;
+          }
+        }
+      }
       info.exporta = entrada.vertices && entrada.glsl.find("xeEscritos |=") != std::string::npos;
       info.exporta_cruda = info.exporta && entrada.glsl.find("xeno_memexport_crudo(") != std::string::npos;
       info.interpoladores_listos = true;
@@ -1303,7 +1250,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
   // The translator's GLSL keeps every vertex shader output (GlslDeTraductor): one variant.
   const bool de_texto = !entrada.glsl.empty();
   const uint32_t variante = entrada.vertices ? (de_texto ? kTodasLasSalidas : salidas) : variante_ps;
-  static const bool magenta = REXCVAR_GET(deko_diagnostico_magenta);
+  static const bool magenta = rex::x360::GetDekoSettings().diagnostico_magenta.Get();
   auto a_glsl = [&](std::span<const uint32_t> spv, uint32_t v) {
     deko::GlslDeko g =
         de_texto ? deko::GlslDeTraductor(entrada.glsl, entrada.vertices, espec, firmadas) : deko::SpirvAGlsl(spv, espec, v);
@@ -1345,6 +1292,9 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
         }
       }
       datos_shaders_[puntero] = datos;
+      if (entrada.vertices && (espec & deko::kSpecAtributos)) {
+        info.con_atributos = puntero;
+      }
     }
     cargados_.emplace(clave, std::move(shader));
     return puntero;
@@ -1358,7 +1308,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
     ++aciertos_cache_;
     return cargar(dksh);
   }
-  static const bool en_fondo = REXCVAR_GET(nfsmw_dk_compilar_en_fondo);
+  static const bool en_fondo = rex::x360::GetDekoSettings().compilar_en_fondo.Get();
   if (entrada.vertices && variante != kTodasLasSalidas && en_fondo &&
       cache_.Buscar({info.huella, espec, kTodasLasSalidas})) {
     // The variant with every interpolator draws the same (the pixel shader ignores the rest) while the exact one
@@ -1407,15 +1357,17 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
     }
     return ShaderDe(entrada, especializacion, salidas, 0, firmadas);
   }
-  if (espec & deko::kSpecSinSignos && en_fondo) {
-    // The version without the sign code draws as the general one while it compiles on the worker: the same image.
-    const uint32_t general = espec & ~deko::kSpecSinSignos;
+  if (espec & (deko::kSpecSinSignos | deko::kSpecAtributos) && en_fondo) {
+    // The version without the sign code, or with hardware attributes, draws as the general one while it compiles on the
+    // worker: the same image.
+    constexpr uint32_t kMejoras = deko::kSpecSinSignos | deko::kSpecAtributos;
+    const uint32_t general = espec & ~kMejoras;
     const deko::CacheDksh::Clave clave_general{huella, general, variante};
     if (cargados_.contains({&entrada, general, variante}) || cache_.Buscar(clave_general) ||
         cache_.EnPaquete(clave_general)) {
       if (en_fondo_.emplace(XXH3_64bits(&clave_cache, sizeof(clave_cache)), true).second) {
         std::weak_ptr<Bandeja> bandeja = bandeja_;
-        compilador_.Encolar(false, a_glsl(espirv, kTodasLasSalidas).glsl,
+        compilador_.Encolar(entrada.vertices, a_glsl(espirv, kTodasLasSalidas).glsl,
                             [bandeja, clave_cache](deko::Compilador::Resultado r) {
                               if (const auto b = bandeja.lock()) {
                                 std::lock_guard<std::mutex> cerrojo(b->candado);
@@ -1427,10 +1379,10 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
                               }
                             });
       }
-      return ShaderDe(entrada, especializacion & ~deko::kSpecSinSignos, salidas, variante_ps);
+      return ShaderDe(entrada, especializacion & ~kMejoras, salidas, variante_ps);
     }
   }
-  static const bool solo_en_fondo = REXCVAR_GET(deko_compilar_solo_en_fondo);
+  static const bool solo_en_fondo = rex::x360::GetDekoSettings().compilar_solo_en_fondo.Get();
   if ((de_texto || solo_en_fondo) && en_fondo) {
     // Translated at run time (the game's GLSL), or every shader with deko_compilar_solo_en_fondo: compiled on the
     // worker while the draw is skipped, as Xenia does, instead of holding the ring thread (a translated vertex shader
@@ -1442,7 +1394,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
       static uint32_t anotados = 0;
       if (anotados < 1000) {
         ++anotados;
-        REXLOG_INFO("[deko3d] compilando en segundo plano: {} huella {:016X} microcodigo {:016X}", nombre,
+        REXLOG_CAT_INFO(rex::log::deko, "[deko3d] compilando en segundo plano: {} huella {:016X} microcodigo {:016X}", nombre,
                     clave_cache.huella, entrada.huella);
       }
       deko::GlslDeko g = a_glsl(espirv, entrada.vertices ? variante : kTodasLasSalidas);
@@ -1467,7 +1419,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
   const uint64_t inicio = deko::AhoraNs();
   deko::GlslDeko g = a_glsl(espirv, entrada.vertices ? variante : kTodasLasSalidas);
   if (g.glsl.empty()) {
-    REXLOG_ERROR("[deko3d] {}: no se pudo pasar a GLSL: {}", nombre, g.error);
+    REXLOG_CAT_ERROR(rex::log::deko, "[deko3d] {}: no se pudo pasar a GLSL: {}", nombre, g.error);
     cargados_.emplace(clave, nullptr);
     return nullptr;
   }
@@ -1476,13 +1428,13 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
   }
   const deko::Compilador::Resultado r = compilador_.Compilar(entrada.vertices, g.glsl);
   if (!r.ok) {
-    REXLOG_ERROR("[deko3d] {}: uam no lo compila: {}", nombre, r.log);
+    REXLOG_CAT_ERROR(rex::log::deko, "[deko3d] {}: uam no lo compila: {}", nombre, r.log);
     cargados_.emplace(clave, nullptr);
     return nullptr;
   }
   ++compilados_en_el_acto_;
   if (compilados_en_el_acto_ <= 64) {
-    REXLOG_INFO("[deko3d] {} compilado en el acto en {:.1f} ms ({} bytes de DKSH)", nombre,
+    REXLOG_CAT_INFO(rex::log::deko, "[deko3d] {} compilado en el acto en {:.1f} ms ({} bytes de DKSH)", nombre,
                 double(deko::AhoraNs() - inicio) / 1e6, r.dksh.size());
   }
   cache_.Anadir(clave_cache, r.dksh);
@@ -1505,7 +1457,7 @@ void RenderDk::RecogerCompilaciones() {
     cache_sucia_ = true;
   }
   if (fallidas) {
-    REXLOG_WARN("[deko3d] {} compilaciones en segundo plano fallidas (se sigue con la variante completa)", fallidas);
+    REXLOG_CAT_WARN(rex::log::deko, "[deko3d] {} compilaciones en segundo plano fallidas (se sigue con la variante completa)", fallidas);
   }
 }
 
@@ -1534,19 +1486,19 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     geometria_.Olvidar();
   }
   // --- Primitive
-  const uint32_t modo_edram = r[gr::XE_GPU_REG_RB_MODECONTROL] & 0x7;
-  if (modo_edram != uint32_t(xenos::EdramMode::kColorDepth) && modo_edram != 5) {
+  const uint32_t modo_edram = r[uint32_t(rex::xenos::Register::RB_MODECONTROL)] & 0x7;
+  if (modo_edram != uint32_t(xenos::EDRAMMode::kColorDepth) && modo_edram != 5) {
     return Rechazar(1, "modo EDRAM sin color ni profundidad");
   }
   // Mode 5 (depth only): the Xenos does not run the pixel shader.
-  const EntradaShader* ps = modo_edram == uint32_t(xenos::EdramMode::kColorDepth) ? p.ps : nullptr;
-  if (!ps && modo_edram == uint32_t(xenos::EdramMode::kColorDepth)) {
+  const EntradaShader* ps = modo_edram == uint32_t(xenos::EDRAMMode::kColorDepth) ? p.ps : nullptr;
+  if (!ps && modo_edram == uint32_t(xenos::EDRAMMode::kColorDepth)) {
     return false;
   }
   if (ps && ps->spirv.empty() && ps->glsl.empty()) {
     return false;
   }
-  const uint32_t iniciador = r[gr::XE_GPU_REG_VGT_DRAW_INITIATOR];
+  const uint32_t iniciador = r[uint32_t(rex::xenos::Register::VGT_DRAW_INITIATOR)];
   const uint32_t tipo = iniciador & 0x3F;
   const uint32_t fuente = (iniciador >> 6) & 0x3;
   const bool indices32 = (iniciador >> 11) & 0x1;
@@ -1556,7 +1508,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   }
   // Direct3D's fast clear: depth-only screen-space rectangles over a colour buffer (BorradoRapidoD3D). The colour part
   // is done there; the depth draw still goes on, as the depth it writes may be a real depth buffer's.
-  if (modo_edram == 5 && tipo == 8 && (r[gr::XE_GPU_REG_PA_CL_VTE_CNTL] & 0x300) == 0x300) {
+  if (modo_edram == 5 && tipo == 8 && (r[uint32_t(rex::xenos::Register::PA_CL_VTE_CNTL)] & 0x300) == 0x300) {
     BorradoRapidoD3D(r, cuenta);
   }
   DkPrimitive primitiva;
@@ -1598,22 +1550,22 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     default:
       if (tipo >= 16 && tipo <= 18) {  // patches: what each kind asks for, once
         const uint64_t huella_vs = InfoDe(*p.vs).huella;
-        const uint32_t estado[] = {iniciador & 0xFFFF, r[gr::XE_GPU_REG_VGT_HOS_CNTL],
-                                   r[gr::XE_GPU_REG_VGT_HOS_MAX_TESS_LEVEL], r[gr::XE_GPU_REG_VGT_HOS_MIN_TESS_LEVEL]};
+        const uint32_t estado[] = {iniciador & 0xFFFF, r[uint32_t(rex::xenos::Register::VGT_HOS_CNTL)],
+                                   r[uint32_t(rex::xenos::Register::VGT_HOS_MAX_TESS_LEVEL)], r[uint32_t(rex::xenos::Register::VGT_HOS_MIN_TESS_LEVEL)]};
         if (firmas_parche_.size() < 40 &&
             firmas_parche_.insert(XXH3_64bits_withSeed(estado, sizeof(estado), huella_vs)).second) {
-          REXLOG_INFO("[deko3d] clase de parche: tipo {} VS {:016X} PS {:016X} indices {} fuente {} 32 bits {} | HOS {:08X} "
+          REXLOG_CAT_INFO(rex::log::deko, "[deko3d] clase de parche: tipo {} VS {:016X} PS {:016X} indices {} fuente {} 32 bits {} | HOS {:08X} "
                       "nivel {} a {} | superficie {:08X} color {:08X} Z {:08X}",
                       tipo, huella_vs, ps ? InfoDe(*ps).huella : 0, cuenta, fuente, indices32, estado[1],
                       std::bit_cast<float>(estado[3]), std::bit_cast<float>(estado[2]),
-                      r[gr::XE_GPU_REG_RB_SURFACE_INFO], r[gr::XE_GPU_REG_RB_COLOR_INFO],
-                      r[gr::XE_GPU_REG_RB_DEPTHCONTROL]);
+                      r[uint32_t(rex::xenos::Register::RB_SURFACE_INFO)], r[uint32_t(rex::xenos::Register::RB_COLOR_INFO)],
+                      r[uint32_t(rex::xenos::Register::RB_DEPTHCONTROL)]);
         }
       }
-      static const bool con_parches = REXCVAR_GET(deko_parches);
+      static const bool con_parches = rex::x360::GetDekoSettings().parches.Get();
       if (!con_parches || tipo != uint32_t(xenos::PrimitiveType::kTrianglePatch) || !indices32 || cuenta < 3 ||
           fuente != uint32_t(xenos::SourceSelect::kDMA) ||
-          (r[gr::XE_GPU_REG_VGT_HOS_CNTL] & 0x3) != uint32_t(xenos::TessellationMode::kAdaptive)) {
+          (r[uint32_t(rex::xenos::Register::VGT_HOS_CNTL)] & 0x3) != uint32_t(xenos::TessellationMode::kAdaptive)) {
         return Rechazar(400 + tipo, "tipo de primitiva todavia no soportado");
       }
       primitiva = DkPrimitive_Triangles;
@@ -1623,14 +1575,14 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   if (fuente == uint32_t(xenos::SourceSelect::kImmediate)) {
     return Rechazar(2, "indices inmediatos");
   }
-  const bool sin_recorte = (r[gr::XE_GPU_REG_PA_CL_CLIP_CNTL] >> 16) & 0x1;
-  const uint32_t modo_sc = r[gr::XE_GPU_REG_PA_SU_SC_MODE_CNTL];
+  const bool sin_recorte = (r[uint32_t(rex::xenos::Register::PA_CL_CLIP_CNTL)] >> 16) & 0x1;
+  const uint32_t modo_sc = r[uint32_t(rex::xenos::Register::PA_SU_SC_MODE_CNTL)];
   // A vertex shader that writes memory (memory export: Halo 3's particles): drawn even when it paints nothing.
   bool exporta = InfoDe(*p.vs).exporta && export_bloque_;
-  static const bool export_cpu = REXCVAR_GET(deko_export_cpu);
+  static const bool export_cpu = rex::x360::GetDekoSettings().export_cpu.Get();
   if (exporta && export_cpu && fuente == uint32_t(xenos::SourceSelect::kAutoIndex)) {
     bool pinta = false;
-    if (p.franja_y || ExportarEnCpu(p, r[gr::XE_GPU_REG_VGT_INDX_OFFSET] & 0xFFFFFF, cuenta, pinta)) {
+    if (p.franja_y || ExportarEnCpu(p, r[uint32_t(rex::xenos::Register::VGT_INDX_OFFSET)] & 0xFFFFFF, cuenta, pinta)) {
       if (!pinta) {
         return true;
       }
@@ -1649,13 +1601,13 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   }
 
   // --- Render targets and what can be skipped
-  uint32_t pitch = r[gr::XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFF;
+  uint32_t pitch = r[uint32_t(rex::xenos::Register::RB_SURFACE_INFO)] & 0x3FFF;
   const uint32_t mascara_registro =
-      modo_edram == uint32_t(xenos::EdramMode::kColorDepth) ? r[gr::XE_GPU_REG_RB_COLOR_MASK] : 0;
-  static constexpr uint32_t kInfoColor[4] = {gr::XE_GPU_REG_RB_COLOR_INFO, gr::XE_GPU_REG_RB_COLOR1_INFO,
-                                             gr::XE_GPU_REG_RB_COLOR2_INFO, gr::XE_GPU_REG_RB_COLOR3_INFO};
-  static constexpr uint32_t kMezcla[4] = {gr::XE_GPU_REG_RB_BLENDCONTROL0, gr::XE_GPU_REG_RB_BLENDCONTROL1,
-                                          gr::XE_GPU_REG_RB_BLENDCONTROL2, gr::XE_GPU_REG_RB_BLENDCONTROL3};
+      modo_edram == uint32_t(xenos::EDRAMMode::kColorDepth) ? r[uint32_t(rex::xenos::Register::RB_COLOR_MASK)] : 0;
+  static constexpr uint32_t kInfoColor[4] = {uint32_t(rex::xenos::Register::RB_COLOR_INFO), uint32_t(rex::xenos::Register::RB_COLOR1_INFO),
+                                             uint32_t(rex::xenos::Register::RB_COLOR2_INFO), uint32_t(rex::xenos::Register::RB_COLOR3_INFO)};
+  static constexpr uint32_t kMezcla[4] = {uint32_t(rex::xenos::Register::RB_BLENDCONTROL0), uint32_t(rex::xenos::Register::RB_BLENDCONTROL1),
+                                          uint32_t(rex::xenos::Register::RB_BLENDCONTROL2), uint32_t(rex::xenos::Register::RB_BLENDCONTROL3)};
   uint64_t claves[5] = {};
   uint32_t mascaras = 0;
   bool hay_destino = false;
@@ -1683,11 +1635,11 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     mascaras |= mascara << (i * 4);
     hay_destino = true;
   }
-  const uint32_t control_profundidad = r[gr::XE_GPU_REG_RB_DEPTHCONTROL];
+  const uint32_t control_profundidad = r[uint32_t(rex::xenos::Register::RB_DEPTHCONTROL)];
   // Draws that cannot change a pixel (nfsmw_nativo_saltar_invisibles; the Vulkan backend explains both cases).
-  static const bool saltar_invisibles = REXCVAR_GET(nfsmw_nativo_saltar_invisibles);
+  static const bool saltar_invisibles = rex::x360::GetDekoSettings().saltar_invisibles.Get();
   if (saltar_invisibles && mascaras) {
-    const uint32_t control_color = r[gr::XE_GPU_REG_RB_COLORCONTROL];
+    const uint32_t control_color = r[uint32_t(rex::xenos::Register::RB_COLORCONTROL)];
     const bool alfa_nunca = ((control_color >> 3) & 0x1) && (control_color & 0x7) == 0;
     uint32_t mascaras_utiles = 0;
     for (uint32_t i = 0; i < 4; ++i) {
@@ -1713,20 +1665,20 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   }
   // No color to write: the pixel shader only matters if it can discard or writes depth.
   if (!mascaras && ps) {
-    const uint32_t control_color = r[gr::XE_GPU_REG_RB_COLORCONTROL];
+    const uint32_t control_color = r[uint32_t(rex::xenos::Register::RB_COLORCONTROL)];
     const bool prueba_alfa = ((control_color >> 3) & 0x1) && (control_color & 0x7) != 7;
-    static const bool sin_ps_sin_color = REXCVAR_GET(nfsmw_nativo_sin_ps_sin_color);
+    static const bool sin_ps_sin_color = rex::x360::GetDekoSettings().sin_ps_sin_color.Get();
     if (!prueba_alfa && !ps->descarta && !(ps->salidas & 0x10)) {
       if (sin_ps_sin_color) {
         ps = nullptr;
       }
-    } else if (REXCVAR_GET(nfsmw_sombras_sin_vegetacion) && REXCVAR_GET(nfsmw_nativo_ps_solo_alfa)) {
+    } else if (rex::x360::GetDekoSettings().sombras_sin_vegetacion.Get() && rex::x360::GetDekoSettings().ps_solo_alfa.Get()) {
       // Only the alpha test is left (vegetation in the shadow map): not drawn (nfsmw_sombras_sin_vegetacion).
       return true;
     }
   }
   if (control_profundidad & 0x3) {  // stencil or z
-    const uint32_t info = r[gr::XE_GPU_REG_RB_DEPTH_INFO];
+    const uint32_t info = r[uint32_t(rex::xenos::Register::RB_DEPTH_INFO)];
     claves[4] = (uint64_t(1) << 62) | (uint64_t(info & 0xFFF) << 24) | (uint64_t((info >> 16) & 0x1) << 16) | pitch;
     hay_destino = true;
   }
@@ -1735,7 +1687,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // its resolves average the samples (Copiar). Direct3D clears a 1x depth buffer through a 4x view half as wide; drawn
   // on an image of its own, the real one kept stale depth (a black box over Halo 3's scene). Halo 3's menu draws its
   // G-buffer at 4x. 2x MSAA (samples one above the other) is not handled.
-  if (((r[gr::XE_GPU_REG_RB_SURFACE_INFO] >> 16) & 0x3) == 2) {
+  if (((r[uint32_t(rex::xenos::Register::RB_SURFACE_INFO)] >> 16) & 0x3) == 2) {
     pitch *= 2;
     for (uint64_t& clave : claves) {
       if (clave) {
@@ -1751,29 +1703,29 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   const bool destino_sombras = pitch >= 1600 && claves[4] && !claves[0] && !claves[1] && !claves[2] && !claves[3];
 
   // --- Depth bias (GetPreferredFacePolygonOffset and command_processor.cpp's scale, as the Vulkan backend)
-  const uint32_t desplazamiento = r[gr::XE_GPU_REG_VGT_INDX_OFFSET] & 0xFFFFFF;
+  const uint32_t desplazamiento = r[uint32_t(rex::xenos::Register::VGT_INDX_OFFSET)] & 0xFFFFFF;
   const bool reinicio = admite_reinicio && ((modo_sc >> 21) & 0x1);
   float escala_sesgo = 0.0f, desplazamiento_sesgo = 0.0f;
   if (tipo >= 4) {
     if (((modo_sc >> 11) & 0x1) && !(modo_sc & 0x1)) {
-      escala_sesgo = Flotante(r[gr::XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_SCALE]);
-      desplazamiento_sesgo = Flotante(r[gr::XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_OFFSET]);
+      escala_sesgo = Flotante(r[uint32_t(rex::xenos::Register::PA_SU_POLY_OFFSET_FRONT_SCALE)]);
+      desplazamiento_sesgo = Flotante(r[uint32_t(rex::xenos::Register::PA_SU_POLY_OFFSET_FRONT_OFFSET)]);
     }
     if (((modo_sc >> 12) & 0x1) && !((modo_sc >> 1) & 0x1) && escala_sesgo == 0.0f && desplazamiento_sesgo == 0.0f) {
-      escala_sesgo = Flotante(r[gr::XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_SCALE]);
-      desplazamiento_sesgo = Flotante(r[gr::XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_OFFSET]);
+      escala_sesgo = Flotante(r[uint32_t(rex::xenos::Register::PA_SU_POLY_OFFSET_BACK_SCALE)]);
+      desplazamiento_sesgo = Flotante(r[uint32_t(rex::xenos::Register::PA_SU_POLY_OFFSET_BACK_OFFSET)]);
     }
   } else if ((modo_sc >> 13) & 0x1) {
-    escala_sesgo = Flotante(r[gr::XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_SCALE]);
-    desplazamiento_sesgo = Flotante(r[gr::XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_OFFSET]);
+    escala_sesgo = Flotante(r[uint32_t(rex::xenos::Register::PA_SU_POLY_OFFSET_FRONT_SCALE)]);
+    desplazamiento_sesgo = Flotante(r[uint32_t(rex::xenos::Register::PA_SU_POLY_OFFSET_FRONT_OFFSET)]);
   }
-  float sesgo[2] = {desplazamiento_sesgo * (((r[gr::XE_GPU_REG_RB_DEPTH_INFO] >> 16) & 0x1)
+  float sesgo[2] = {desplazamiento_sesgo * (((r[uint32_t(rex::xenos::Register::RB_DEPTH_INFO)] >> 16) & 0x1)
                                                 ? float(uint32_t(1) << 24)
                                                 : float((uint32_t(1) << 24) - 1)),
                     escala_sesgo * (1.0f / 16.0f)};
   if (destino_sombras && tipo >= 4 && sesgo[0] == 0.0f && sesgo[1] == 0.0f) {
-    sesgo[0] = float(REXCVAR_GET(nfsmw_nativo_sombras_sesgo_constante)) * 1000.0f;
-    sesgo[1] = float(REXCVAR_GET(nfsmw_nativo_sombras_sesgo_pendiente)) * 0.1f;
+    sesgo[0] = float(rex::x360::GetDekoSettings().sombras_sesgo_constante.Get()) * 1000.0f;
+    sesgo[1] = float(rex::x360::GetDekoSettings().sombras_sesgo_pendiente.Get()) * 0.1f;
   }
   const bool con_sesgo = sesgo[0] != 0.0f || sesgo[1] != 0.0f;
 
@@ -1791,24 +1743,24 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   uint32_t indice_reinicio = 0;
   deko::AlmacenGeometria::Resultado indices_almacen{};
   if (fuente == uint32_t(xenos::SourceSelect::kDMA)) {
-    const uint32_t tamano = r[gr::XE_GPU_REG_VGT_DMA_SIZE];
+    const uint32_t tamano = r[uint32_t(rex::xenos::Register::VGT_DMA_SIZE)];
     const auto orden = static_cast<xenos::Endian>(tamano >> 30);
     const uint32_t bytes = indices32 ? 4 : 2;
-    const uint32_t base = r[gr::XE_GPU_REG_VGT_DMA_BASE] & ~(bytes - 1);
+    const uint32_t base = r[uint32_t(rex::xenos::Register::VGT_DMA_BASE)] & ~(bytes - 1);
     if (cuenta > (tamano & 0xFFFFFF) || uint64_t(base & 0x1FFFFFFF) + uint64_t(cuenta) * bytes > kMemoriaFisica) {
       return Rechazar(7, "indices fuera de su bufer");
     }
-    const uint8_t* datos = memoria_->TranslatePhysical(base & 0x1FFFFFFF);
+    const uint8_t* datos = memoria_.TranslatePhysical(base & 0x1FFFFFFF);
     if (parche) {
       if (!entrada->enlaces.empty()) {
         return Rechazar(417, "parches con vertices por atributo");
       }
-      IndicesDeParches(datos, cuenta / 3, orden, Flotante(r[gr::XE_GPU_REG_VGT_HOS_MIN_TESS_LEVEL]),
-                       Flotante(r[gr::XE_GPU_REG_VGT_HOS_MAX_TESS_LEVEL]), indices_parche_);
+      IndicesDeParches(datos, cuenta / 3, orden, Flotante(r[uint32_t(rex::xenos::Register::VGT_HOS_MIN_TESS_LEVEL)]),
+                       Flotante(r[uint32_t(rex::xenos::Register::VGT_HOS_MAX_TESS_LEVEL)]), indices_parche_);
     }
     indices_datos = datos;
     indices_orden = orden;
-    indice_reinicio = r[gr::XE_GPU_REG_VGT_MULTI_PRIM_IB_RESET_INDX] & 0xFFFFFF;
+    indice_reinicio = r[uint32_t(rex::xenos::Register::VGT_MULTI_PRIM_IB_RESET_INDX)] & 0xFFFFFF;
     // The usual case: 16 bits without restart or offset, uploaded as 16 bits. The rest as 32 bits.
     indices_de_16 = !indices32 && !reinicio && !desplazamiento &&
                     (orden == xenos::Endian::k8in16 || orden == xenos::Endian::kNone);
@@ -1881,7 +1833,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       return Rechazar(12, "vertices fuera de la memoria");
     }
     OlvidarExportadas(uint32_t(direccion + inicio), uint32_t(direccion + inicio + necesarios));
-    origenes[b] = {memoria_->TranslatePhysical(uint32_t(direccion + inicio)), static_cast<xenos::Endian>(d1 & 0x3),
+    origenes[b] = {memoria_.TranslatePhysical(uint32_t(direccion + inicio)), static_cast<xenos::Endian>(d1 & 0x3),
                    uint32_t(necesarios)};
     bytes_vertices += (uint32_t(necesarios) + 15) & ~15u;
   }
@@ -1934,8 +1886,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       }
       const uint32_t* fetch = r + kRegFetch + uint32_t(sampler.registro) * 6;
       CacheFetch& cache = cache_fetch_[ClaveFetch(fetch) & (cache_fetch_.size() - 1)];
-      if (!(fotograma_ <= cache.valido_hasta && cache.generacion == generacion_texturas_ &&
-            std::memcmp(cache.fetch.data(), fetch, sizeof(cache.fetch)) == 0)) {
+      if (!(fotograma_ <= cache.valido_hasta && std::memcmp(cache.fetch.data(), fetch, sizeof(cache.fetch)) == 0 &&
+            SinCambios(cache))) {
+        ++texturas_preparadas_;
         bool puntual = false;
         uint32_t ancho = 0, alto = 0;
         uint64_t valido_hasta = fotograma_;
@@ -1947,6 +1900,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         cache.alto = alto;
         cache.fotograma = fotograma_;
         cache.generacion = generacion_texturas_;
+        cache.inicio = rango_preparado_.first;
+        cache.fin = rango_preparado_.second;
         std::memcpy(cache.fetch.data(), fetch, sizeof(cache.fetch));
       }
       valido_minimo = std::min(valido_minimo, cache.valido_hasta);
@@ -2001,11 +1956,11 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   }
   // nfsmw_dk_diag_combinaciones: each new combination once, to stderr (the buffered log loses its tail when the
   // game is closed). Image slots 0-2 are the empty textures; "R" marks a resolved (render target) texture.
-  if (ps && REXCVAR_GET(nfsmw_dk_diag_combinaciones)) {
+  if (ps && rex::x360::GetDekoSettings().diag_combinaciones.Get()) {
     static std::unordered_map<uint64_t, bool> vistas;
     uint64_t clave = XXH3_64bits(&ps, sizeof(ps)) ^ (XXH3_64bits(&p.vs, sizeof(p.vs)) * 3);
-    const uint32_t estado[4] = {r[gr::XE_GPU_REG_RB_BLENDCONTROL0], r[gr::XE_GPU_REG_RB_COLORCONTROL],
-                                r[gr::XE_GPU_REG_RB_COLOR_MASK], r[gr::XE_GPU_REG_RB_DEPTHCONTROL]};
+    const uint32_t estado[4] = {r[uint32_t(rex::xenos::Register::RB_BLENDCONTROL0)], r[uint32_t(rex::xenos::Register::RB_COLORCONTROL)],
+                                r[uint32_t(rex::xenos::Register::RB_COLOR_MASK)], r[uint32_t(rex::xenos::Register::RB_DEPTHCONTROL)]};
     clave = XXH3_64bits_withSeed(estado, sizeof(estado), clave);
     std::string texto;
     for (const SamplerShader& sampler : ps->samplers) {
@@ -2018,7 +1973,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       const uint32_t ranura = uint32_t(texturas[sampler.registro] & 0xFFFFF);
       const uint32_t marca[3] = {base, formato, ranura < 3 ? 0u : 1u};
       clave = XXH3_64bits_withSeed(marca, sizeof(marca), clave);
-      texto += fmt::format(" t{}={:08X}/f{}/{}x{}/sw{:03X}{}{}", sampler.registro, base, formato,
+      texto += std::format(" t{}={:08X}/f{}/{}x{}/sw{:03X}{}{}", sampler.registro, base, formato,
                            (fetch[2] & 0x1FFF) + 1, ((fetch[2] >> 13) & 0x1FFF) + 1, (fetch[3] >> 1) & 0xFFF,
                            ranura < 3 ? "/VACIA" : "", TexturaResuelta(base) ? "/R" : "");
     }
@@ -2029,7 +1984,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     }
   }
   // nfsmw_dk_diag_ps: the guest bytes of one shader's large textures, each time they change.
-  if (ps && int32_t(ps->numero) == REXCVAR_GET(nfsmw_dk_diag_ps)) {
+  if (ps && int32_t(ps->numero) == rex::x360::GetDekoSettings().diag_ps.Get()) {
     static std::unordered_map<uint64_t, bool> volcadas;
     for (const SamplerShader& sampler : ps->samplers) {
       if (sampler.registro >= 16 || volcadas.size() >= 12) {
@@ -2041,7 +1996,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       }
       const uint32_t base = ((fetch[1] >> 12) << 12) & 0x1FFFFFFF;
       constexpr size_t kBytes = 1u << 20;
-      const uint8_t* crudo = memoria_->TranslatePhysical(base);
+      const uint8_t* crudo = memoria_.TranslatePhysical(base);
       const uint64_t contenido = XXH3_64bits(crudo, kBytes) ^ base;
       if (!volcadas.emplace(contenido, true).second) {
         continue;
@@ -2053,10 +2008,10 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
                    "%08X alpha_ref %g mezcla %08X c0 (%g %g %g %g) c1 (%g %g %g %g) c2 (%g %g %g %g) c3 (%g %g %g %g)\n",
                    static_cast<unsigned long long>(fotograma_), ps->numero, sampler.registro, base,
                    static_cast<unsigned long long>(contenido), fetch[0], fetch[1], fetch[2], fetch[3], fetch[4],
-                   fetch[5], r[gr::XE_GPU_REG_RB_COLORCONTROL], Flotante(r[gr::XE_GPU_REG_RB_ALPHA_REF]),
-                   r[gr::XE_GPU_REG_RB_BLENDCONTROL0], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9],
+                   fetch[5], r[uint32_t(rex::xenos::Register::RB_COLORCONTROL)], Flotante(r[uint32_t(rex::xenos::Register::RB_ALPHA_REF)]),
+                   r[uint32_t(rex::xenos::Register::RB_BLENDCONTROL0)], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9],
                    c[10], c[11], c[12], c[13], c[14], c[15]);
-      const std::string ruta = fmt::format("{}diag_tex_{:08X}_f{}.bin", RexSwitchLogDir(), base, fotograma_);
+      const std::string ruta = std::format("{}diag_tex_{:08X}_f{}.bin", RexSwitchLogDir(), base, fotograma_);
       if (FILE* f = std::fopen(ruta.c_str(), "wb")) {
         std::fwrite(crudo, 1, kBytes, f);
         std::fclose(f);
@@ -2072,6 +2027,23 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     ns_sub_estado_[i] += ahora - marca_sub;
     marca_sub = ahora;
   };
+  // --- The vertex shader first where it may read its vertices as hardware attributes: which one is loaded says how its
+  // buffers are bound
+  static const bool atributos_activos = rex::x360::GetDekoSettings().vertices_por_atributos.Get();
+  static const bool inv_tamano = rex::x360::GetDekoSettings().inv_tamano_tex.Get();
+  InfoShader& info_vs = InfoDe(*p.vs);
+  const DkShader* vs = nullptr;
+  bool por_atributos = false;
+  if (atributos_activos && info_vs.por_atributos && !parche && !exporta) {
+    vs = ShaderDe(*p.vs, (inv_tamano ? kSpecInvTamanoTex : 0u) | deko::kSpecAtributos, kTodasLasSalidas);
+    if (!vs) {
+      return Rechazar(60, "shader sin DKSH");
+    }
+    por_atributos = vs == info_vs.con_atributos;
+  }
+  std::array<DkBufExtents, 16> bufers_atributos{};
+  uint32_t n_bufers_atributos = 0;
+
   // --- Upload space for everything this draw needs from here on, all in one slot
   const uint32_t bytes_indices =
       con_indices && !indices_almacen.gpu ? (indices_de_16 ? n_indices * 2 : n_indices * 4) : 0;
@@ -2124,7 +2096,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         OlvidarExportadas(direccion + inicio, direccion + inicio + bytes);
       }
       buferes_vf[n_buferes_vf++] = {e->vertices ? DkStage_Vertex : DkStage_Fragment, b,
-                                    bytes ? memoria_->TranslatePhysical(direccion + inicio) : nullptr,
+                                    bytes ? memoria_.TranslatePhysical(direccion + inicio) : nullptr,
                                     static_cast<xenos::Endian>(d1 & 0x3), bytes, inicio};
       bytes_buferes_vf += ((std::max(bytes, 16u) + 255) & ~255u) + DK_UNIFORM_BUF_ALIGNMENT;
     }
@@ -2153,6 +2125,17 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   for (uint32_t i = 0; i < n_buferes_vf; ++i) {
     const BuferVf& v = buferes_vf[i];
     const uint32_t tam = (std::max(v.bytes, 16u) + 15) & ~15u;
+    // Bound as a storage buffer, or as the vertex buffer of its attributes: from the draw's first vertex, as gl_VertexID
+    // (compartidas[122]). They come in the order of the bindings, as EntradaVerticesDk's.
+    const auto enlazar = [&](DkGpuAddr gpu) {
+      if (!por_atributos || v.etapa != DkStage_Vertex || !((info_vs.buffers_atributos >> v.enlace) & 0x1)) {
+        dkCmdBufBindStorageBuffer(cmd, v.etapa, v.enlace, gpu - v.inicio, tam + v.inicio);
+        return;
+      }
+      const uint64_t primero = uint64_t(vmin) * info_vs.zancada_vf[v.enlace] * 4, hasta = uint64_t(v.inicio) + tam;
+      bufers_atributos[n_bufers_atributos++] =
+          primero < hasta ? DkBufExtents{gpu - v.inicio + primero, uint32_t(hasta - primero)} : DkBufExtents{gpu, 0};
+    };
     // Kept from an earlier frame with the same content (the geometry store, as the vertex streams): Halo 3 reads all
     // its vertices this way, and copying and byte-swapping each range every draw was most of the 24-29 MB a frame
     // the ring thread wrote.
@@ -2166,7 +2149,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
           });
       if (en_almacen.gpu) {
         geometria_.Usar(en_almacen.entrada, trabajo_);
-        dkCmdBufBindStorageBuffer(cmd, v.etapa, v.enlace, en_almacen.gpu - v.inicio, tam + v.inicio);
+        enlazar(en_almacen.gpu);
         continue;
       }
     }
@@ -2176,7 +2159,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     const uint32_t clave_orden = uint32_t(v.orden);
     uint64_t ya = 0;
     if (v.bytes && dedupe_.Buscar(direccion_cpu, v.bytes, clave_orden, ya)) {
-      dkCmdBufBindStorageBuffer(cmd, v.etapa, v.enlace, DkGpuAddr(ya) - v.inicio, tam + v.inicio);
+      enlazar(DkGpuAddr(ya));
       continue;
     }
     const deko::Subida s = nucleo_.Reservar(tam, DK_UNIFORM_BUF_ALIGNMENT);
@@ -2190,7 +2173,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     if (v.bytes) {
       dedupe_.Anotar(direccion_cpu, v.bytes, clave_orden, uint64_t(s.gpu));
     }
-    dkCmdBufBindStorageBuffer(cmd, v.etapa, v.enlace, s.gpu - v.inicio, tam + v.inicio);
+    enlazar(s.gpu);
   }
   if (bloque_halo) {
     // 256 booleans (8 words at 0x4900) then the 32 loop constants (0x4908): halo3_shader_common.h's block.
@@ -2205,7 +2188,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   cortar_sub(1);
 
   // --- Framing (cached while generacion_encuadre and the pass do not change)
-  const uint32_t vte = r[gr::XE_GPU_REG_PA_CL_VTE_CNTL];
+  const uint32_t vte = r[uint32_t(rex::xenos::Register::PA_CL_VTE_CNTL)];
   float viewport[6];
   float ndc[4];
   DkScissor tijera;
@@ -2232,7 +2215,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // drawn whole, each tile shaded the full screen and marked the other targets' tiles as its own. Not for the
   // shadow targets, larger here than on the console.
   if (!vacio && !destino_sombras && !franja_pase_) {
-    const uint32_t info = r[gr::XE_GPU_REG_RB_SURFACE_INFO];
+    const uint32_t info = r[uint32_t(rex::xenos::Register::RB_SURFACE_INFO)];
     const uint32_t muestras_4x = ((info >> 16) & 0x3) == 2 ? 2 : 1;
     const uint32_t filas_por_franja = ((info >> 16) & 0x3) ? 8 : 16;
     const uint32_t losas_fila = ((info & 0x3FFF) * muestras_4x + 79) / 80;
@@ -2313,8 +2296,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   cortar_sub(2);
   // --- Specialization and shared constants
   uint32_t especializacion = entrada->especializacion;
-  static const bool inv_tamano = REXCVAR_GET(nfsmw_nativo_inv_tamano_tex);
-  static const bool pcf_barato = REXCVAR_GET(nfsmw_nativo_pcf_barato);
+  static const bool pcf_barato = rex::x360::GetDekoSettings().pcf_barato.Get();
   if (inv_tamano) {
     especializacion |= kSpecInvTamanoTex;
   }
@@ -2333,11 +2315,11 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     DibujoDeCochesSombra(!(control_z & 0x1) && (!escribe_z || funcion_z == 0 || funcion_z == 1 || funcion_z == 3),
                          control_z);
   }
-  const uint32_t control_color = r[gr::XE_GPU_REG_RB_COLORCONTROL];
+  const uint32_t control_color = r[uint32_t(rex::xenos::Register::RB_COLORCONTROL)];
   float umbral_alfa = 0.0f;
   uint32_t funcion_alfa = 7;  // always
   if (ps && ((control_color >> 3) & 0x1) && (control_color & 0x7) != 7) {
-    umbral_alfa = Flotante(r[gr::XE_GPU_REG_RB_ALPHA_REF]);
+    umbral_alfa = Flotante(r[uint32_t(rex::xenos::Register::RB_ALPHA_REF)]);
     funcion_alfa = control_color & 0x7;
     especializacion |= 0x2 | ((funcion_alfa & 0x7u) << kSpecFuncionAlfaDesplazamiento);
   }
@@ -2365,12 +2347,12 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       static std::unordered_map<uint64_t, bool> vistas;
       if (vistas.size() < 2000 &&
           vistas.emplace(XXH3_64bits_withSeed(&firmadas, sizeof(firmadas), InfoDe(*ps).huella), true).second) {
-        REXLOG_INFO("[deko3d] texturas con signo o exponente: PS {:016X} ranuras {:016X}", InfoDe(*ps).huella, firmadas);
+        REXLOG_CAT_INFO(rex::log::deko, "[deko3d] texturas con signo o exponente: PS {:016X} ranuras {:016X}", InfoDe(*ps).huella, firmadas);
       }
     } else {
       ++dibujos_sin_signo_;
     }
-    if (REXCVAR_GET(deko_sin_codigo_de_signos)) {
+    if (rex::x360::GetDekoSettings().sin_codigo_de_signos.Get()) {
       especializacion |= deko::kSpecSinSignos;
       firmadas_ps = firmadas;
     }
@@ -2381,14 +2363,14 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // tests depth, testing first is exact and hidden fragments are not shaded. Not for the bright pass and the
   // composite (full-screen, no depth). Game occlusion queries are not measured by this backend, so there is no
   // count to protect.
-  if (ps && claves[4] && mascaras && REXCVAR_GET(nfsmw_nativo_z_temprana)) {
+  if (ps && claves[4] && mascaras && rex::x360::GetDekoSettings().z_temprana.Get()) {
     const bool prueba_z = (control_profundidad >> 1) & 0x1;
     const bool escribe_z = prueba_z && ((control_profundidad >> 2) & 0x1);
     const bool ps_escribe_z = ps->salidas & 0x10;
     const bool tardio = (especializacion & 0x2) || ps->descarta || ps_escribe_z;
     if (prueba_z && tardio && !escribe_z && !ps_escribe_z && !clase.pantalla_completa_sin_z) {
-      if (EstencilNoEscribe(control_profundidad, r[gr::XE_GPU_REG_RB_STENCILREFMASK],
-                            r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF])) {
+      if (EstencilNoEscribe(control_profundidad, r[uint32_t(rex::xenos::Register::RB_STENCILREFMASK)],
+                            r[uint32_t(rex::xenos::Register::RB_STENCILREFMASK_BF)])) {
         variante_ps |= kVarianteZTemprana;
         ++dibujos_z_temprana_;
       } else {
@@ -2398,7 +2380,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   }
   compartidas[64] = (r[kRegBooleanos] & 0xFFFF) | ((r[kRegBooleanos + 4] & 0xFFFF) << 16);
   compartidas[65] = 0;  // g_SwappedTexcoords
-  if (!(r[gr::XE_GPU_REG_PA_SU_VTX_CNTL] & 0x1)) {  // PixelCenter::kD3DZero
+  if (!(r[uint32_t(rex::xenos::Register::PA_SU_VTX_CNTL)] & 0x1)) {  // PixelCenter::kD3DZero
     // Half a guest pixel: a whole host pixel when a 4x surface is drawn in sample space.
     const float medio[2] = {pase_escala_ / viewport[2], -pase_escala_ / std::abs(viewport[3])};
     std::memcpy(&compartidas[66], medio, sizeof(medio));
@@ -2431,8 +2413,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // Bytes 496-508: 2^RB_COLOR_INFO color_exp_bias (signed, bits 20-25) per render target, which the translator's pixel
   // shaders multiply their outputs by (the Xenos scales what reaches a target; Halo 3 writes its final image to 7e3
   // with +5 and copies it out with -5, which Copiar applies).
-  static constexpr uint32_t kInfoColorSesgo[4] = {gr::XE_GPU_REG_RB_COLOR_INFO, gr::XE_GPU_REG_RB_COLOR1_INFO,
-                                                  gr::XE_GPU_REG_RB_COLOR2_INFO, gr::XE_GPU_REG_RB_COLOR3_INFO};
+  static constexpr uint32_t kInfoColorSesgo[4] = {uint32_t(rex::xenos::Register::RB_COLOR_INFO), uint32_t(rex::xenos::Register::RB_COLOR1_INFO),
+                                                  uint32_t(rex::xenos::Register::RB_COLOR2_INFO), uint32_t(rex::xenos::Register::RB_COLOR3_INFO)};
   for (uint32_t i = 0; i < 4; ++i) {
     const float factor = std::ldexp(1.0f, int32_t(r[kInfoColorSesgo[i]] << 6) >> 26);
     std::memcpy(&compartidas[124 + i], &factor, sizeof(factor));
@@ -2464,10 +2446,10 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
                             con_indices && n_indices == kIndicesDomoCielo && dibujos_en_pase_ == 0;
     if (es_el_domo && ++cielo_guardia_en_fotograma_ > 1 && cielo_guardia_ != kCieloDescartado) {
       cielo_guardia_ = kCieloDescartado;
-      REXLOG_WARN("[deko3d] cielo: la guardia ve {} domos en el MISMO fotograma; no se aplaza nada en la sesion",
+      REXLOG_CAT_WARN(rex::log::deko, "[deko3d] cielo: la guardia ve {} domos en el MISMO fotograma; no se aplaza nada en la sesion",
                   cielo_guardia_en_fotograma_);
     }
-    static const bool aplazar_cielo = REXCVAR_GET(nfsmw_nativo_cielo_aplazado);
+    static const bool aplazar_cielo = rex::x360::GetDekoSettings().cielo_aplazado.Get();
     es_cielo = aplazar_cielo && es_el_domo && cielo_guardia_ == kCieloAplazando;
   }
   if (cielo_pendiente_ && (es_cielo || !(opaco_en_todos && escribe_z_dibujo))) {
@@ -2477,8 +2459,10 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   cortar_sub(3);
 
   // --- Shaders
-  const uint32_t especializacion_vs = (especializacion & ~deko::kSpecParche) | (parche ? deko::kSpecParche : 0u);
-  const DkShader* vs = ShaderDe(*p.vs, especializacion_vs, ps ? InfoDe(*ps).interpoladores : 0u);
+  if (!vs) {
+    const uint32_t especializacion_vs = (especializacion & ~deko::kSpecParche) | (parche ? deko::kSpecParche : 0u);
+    vs = ShaderDe(*p.vs, especializacion_vs, ps ? InfoDe(*ps).interpoladores : 0u);
+  }
   const DkShader* fs = ps ? ShaderDe(*ps, especializacion, 0, variante_ps, firmadas_ps) : (fs_vacio_valido_ ? &fs_vacio_ : nullptr);
   if (!vs || !fs) {
     return Rechazar(60, "shader sin DKSH");
@@ -2583,8 +2567,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       ds.depthCompareOp = DkCompareOp(((d >> 4) & 0x7) + 1);  // the Xenos functions in deko3d's order, from 1
       // deko_sin_estencil (diagnostic): Halo 3 writes its stencil (a dither pattern) through a colour view of the depth
       // buffer's EDRAM, which is not carried into the depth image yet; without it every stencil test fails.
-      static const bool sin_estencil = REXCVAR_GET(deko_sin_estencil);
-      static const bool sin_profundidad = REXCVAR_GET(deko_sin_prueba_profundidad);
+      static const bool sin_estencil = rex::x360::GetDekoSettings().sin_estencil.Get();
+      static const bool sin_profundidad = rex::x360::GetDekoSettings().sin_prueba_profundidad.Get();
       ds.stencilTestEnable = (d & 0x1) && !sin_estencil;
       if (sin_profundidad) {
         ds.depthCompareOp = DkCompareOp_Always;  // deko_sin_prueba_profundidad (diagnostic)
@@ -2605,8 +2589,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         ds.stencilBackPassOp = ds.stencilFrontPassOp;
         ds.stencilBackDepthFailOp = ds.stencilFrontDepthFailOp;
       }
-      const uint32_t frente = r[gr::XE_GPU_REG_RB_STENCILREFMASK];
-      const uint32_t dorso = ((d >> 7) & 0x1) ? r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF] : frente;
+      const uint32_t frente = r[uint32_t(rex::xenos::Register::RB_STENCILREFMASK)];
+      const uint32_t dorso = ((d >> 7) & 0x1) ? r[uint32_t(rex::xenos::Register::RB_STENCILREFMASK_BF)] : frente;
       if (ds.stencilTestEnable && (!g_.valido || frente != g_.stencil[0] || dorso != g_.stencil[1])) {
         // ref in bits 0-7, compare mask in 8-15, write mask in 16-23
         dkCmdBufSetStencil(cmd, DkFace_Front, uint8_t(frente >> 16), uint8_t(frente), uint8_t(frente >> 8));
@@ -2621,10 +2605,10 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     }
   }
   {
-    const float mezcla_constante[4] = {Flotante(r[gr::XE_GPU_REG_RB_BLEND_RED]),
-                                       Flotante(r[gr::XE_GPU_REG_RB_BLEND_GREEN]),
-                                       Flotante(r[gr::XE_GPU_REG_RB_BLEND_BLUE]),
-                                       Flotante(r[gr::XE_GPU_REG_RB_BLEND_ALPHA])};
+    const float mezcla_constante[4] = {Flotante(r[uint32_t(rex::xenos::Register::RB_BLEND_RED)]),
+                                       Flotante(r[uint32_t(rex::xenos::Register::RB_BLEND_GREEN)]),
+                                       Flotante(r[uint32_t(rex::xenos::Register::RB_BLEND_BLUE)]),
+                                       Flotante(r[uint32_t(rex::xenos::Register::RB_BLEND_ALPHA)])};
     if (!g_.valido || std::memcmp(mezcla_constante, g_.mezcla_constante, sizeof(mezcla_constante)) != 0) {
       dkCmdBufSetBlendConst(cmd, mezcla_constante[0], mezcla_constante[1], mezcla_constante[2], mezcla_constante[3]);
       std::memcpy(g_.mezcla_constante, mezcla_constante, sizeof(mezcla_constante));
@@ -2665,10 +2649,11 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       g_.tijera = tijera;
     }
   }
-  if (!g_.valido || entrada != g_.entrada) {
-    dkCmdBufBindVtxAttribState(cmd, entrada->atributos.data(), entrada->n_atributos);
-    dkCmdBufBindVtxBufferState(cmd, entrada->estado_bufers.data(), uint32_t(entrada->enlaces.size()));
-    g_.entrada = entrada;
+  const EntradaVerticesDk* const estado_vertices = por_atributos ? info_vs.por_atributos.get() : entrada;
+  if (!g_.valido || estado_vertices != g_.entrada) {
+    dkCmdBufBindVtxAttribState(cmd, estado_vertices->atributos.data(), estado_vertices->n_atributos);
+    dkCmdBufBindVtxBufferState(cmd, estado_vertices->estado_bufers.data(), uint32_t(estado_vertices->enlaces.size()));
+    g_.entrada = estado_vertices;
   }
   if (n_texturas && (!g_.valido || n_texturas > g_.n_texturas ||
                      std::memcmp(texturas.data(), g_.texturas.data(), n_texturas * sizeof(DkResHandle)) != 0)) {
@@ -2718,6 +2703,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   for (size_t b = 0; b < entrada->enlaces.size(); ++b) {
     dkCmdBufBindVtxBuffers(cmd, uint32_t(b), &bufers[b], 1);
   }
+  for (uint32_t b = 0; b < n_bufers_atributos; ++b) {
+    dkCmdBufBindVtxBuffers(cmd, b, &bufers_atributos[b], 1);
+  }
   cortar_etapa(3);
   DkGpuAddr dir_indices = 0;
   if (con_indices) {
@@ -2744,7 +2732,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     dkCmdBufBindIdxBuffer(cmd, indices_de_16 ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32, dir_indices);
   }
   cortar_etapa(4);
-  static const bool por_diferencias = REXCVAR_GET(nfsmw_dk_constantes_por_diferencias);
+  static const bool por_diferencias = rex::x360::GetDekoSettings().constantes_por_diferencias.Get();
   if (por_diferencias && !es_cielo) {
     constexpr uint32_t kBloqueCompartidas = 768;  // dkCmdBufPushConstants wants the block size in 256-byte steps
     if (bloques_trabajo_ != trabajo_) {
@@ -2919,26 +2907,26 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     // reads or the outputs.
     const uint32_t elementos = con_indices ? n_indices : cuenta;
     if (volcando_captura_) {
-      std::string linea = fmt::format(
+      std::string linea = std::format(
           "  d PS n{} VS n{} pase {}x{} vp {:.0f},{:.0f} {:.0f}x{:.0f} prim {} elem {} mezcla {:08X} color {:08X} ref {:.3f} "
           "mascaras {:04X} z {:08X}",
           ps ? ps->numero : 9999u, p.vs ? p.vs->numero : 9999u, g_.pase_ancho, g_.pase_alto, viewport[0], viewport[1],
-          viewport[2], viewport[3], uint32_t(primitiva), elementos, r[gr::XE_GPU_REG_RB_BLENDCONTROL0],
-          r[gr::XE_GPU_REG_RB_COLORCONTROL], Flotante(r[gr::XE_GPU_REG_RB_ALPHA_REF]), mascaras, control_profundidad);
+          viewport[2], viewport[3], uint32_t(primitiva), elementos, r[uint32_t(rex::xenos::Register::RB_BLENDCONTROL0)],
+          r[uint32_t(rex::xenos::Register::RB_COLORCONTROL)], Flotante(r[uint32_t(rex::xenos::Register::RB_ALPHA_REF)]), mascaras, control_profundidad);
       if (ps) {
         for (const SamplerShader& sampler : ps->samplers) {
           if (sampler.registro < 16) {
             const uint32_t* fetch = r + kRegFetch + uint32_t(sampler.registro) * 6;
             const uint32_t base = ((fetch[1] >> 12) << 12) & 0x1FFFFFFF;
-            linea += fmt::format(" t{}={:08X}/f{}/{}x{}{}{}", sampler.registro, base, fetch[1] & 0x3F,
+            linea += std::format(" t{}={:08X}/f{}/{}x{}{}{}", sampler.registro, base, fetch[1] & 0x3F,
                                  (fetch[2] & 0x1FFF) + 1, ((fetch[2] >> 13) & 0x1FFF) + 1,
                                  (texturas[sampler.registro] & 0xFFFFF) < 3 ? "/VACIA" : "",
                                  TexturaResuelta(base) ? "/R" : "");
             // A 1x1 texture (Halo 3's fade and tint colors): its word as the guest wrote it.
             if (!(fetch[2] & 0x3FFFFFF) && !TexturaResuelta(base)) {
               uint32_t palabra;
-              std::memcpy(&palabra, memoria_->TranslatePhysical(base), 4);
-              linea += fmt::format("/v{:08X}", palabra);
+              std::memcpy(&palabra, memoria_.TranslatePhysical(base), 4);
+              linea += std::format("/v{:08X}", palabra);
             }
           }
         }
@@ -2949,35 +2937,35 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         for (const uint32_t c : {0u, 1u, 2u, 98u, 99u, 100u, 254u, 255u}) {
           float v[4];
           std::memcpy(v, r + kRegConstantesPs + c * 4, sizeof(v));
-          linea += fmt::format(" c{}=({:.3g},{:.3g},{:.3g},{:.3g})", c, v[0], v[1], v[2], v[3]);
+          linea += std::format(" c{}=({:.3g},{:.3g},{:.3g},{:.3g})", c, v[0], v[1], v[2], v[3]);
         }
       }
       // The depth path: PA_CL_VTE_CNTL, ZSCALE/ZOFFSET, PA_CL_CLIP_CNTL, the host depth range; for a draw without a
       // pixel shader (depth-only, Direct3D's clears) the first vertex's z as fetch constant 0 holds it.
-      linea += fmt::format(" vte={:03X} zs={:.4g} zo={:.4g} clip={:08X} rango={:.4g}..{:.4g}",
-                           r[gr::XE_GPU_REG_PA_CL_VTE_CNTL], Flotante(r[gr::XE_GPU_REG_PA_CL_VPORT_ZSCALE]),
-                           Flotante(r[gr::XE_GPU_REG_PA_CL_VPORT_ZOFFSET]), r[gr::XE_GPU_REG_PA_CL_CLIP_CNTL],
+      linea += std::format(" vte={:03X} zs={:.4g} zo={:.4g} clip={:08X} rango={:.4g}..{:.4g}",
+                           r[uint32_t(rex::xenos::Register::PA_CL_VTE_CNTL)], Flotante(r[uint32_t(rex::xenos::Register::PA_CL_VPORT_ZSCALE)]),
+                           Flotante(r[uint32_t(rex::xenos::Register::PA_CL_VPORT_ZOFFSET)]), r[uint32_t(rex::xenos::Register::PA_CL_CLIP_CNTL)],
                            viewport[4], viewport[5]);
       if (!ps && (r[kRegFetch] & 0x3) == uint32_t(xenos::FetchConstantType::kVertex)) {
         uint32_t crudo;
-        std::memcpy(&crudo, memoria_->TranslatePhysical((r[kRegFetch] & ~0x3u) + 8), 4);
-        crudo = xenos::GpuSwap(crudo, static_cast<xenos::Endian>(r[kRegFetch + 1] & 0x3));
+        std::memcpy(&crudo, memoria_.TranslatePhysical((r[kRegFetch] & ~0x3u) + 8), 4);
+        crudo = xenos::GPUSwap(crudo, static_cast<xenos::Endian>(r[kRegFetch + 1] & 0x3));
         float z;
         std::memcpy(&z, &crudo, 4);
-        linea += fmt::format(" z_vertice={:.4g}", z);
+        linea += std::format(" z_vertice={:.4g}", z);
       }
       // Where it draws: each color target's EDRAM base and format, and the depth one.
       for (uint32_t i = 0; i < 5; ++i) {
         if (claves[i]) {
-          linea += fmt::format(" {}{}={:03X}/f{}", i < 4 ? "rt" : "z", i < 4 ? i : 0u,
+          linea += std::format(" {}{}={:03X}/f{}", i < 4 ? "rt" : "z", i < 4 ? i : 0u,
                                uint32_t(claves[i] >> 24) & 0xFFF, uint32_t(claves[i] >> 16) & 0xF);
           if (i < 4) {
             // Its exponent bias (RB_COLOR_INFO bits 20-25, signed): the shaders scale their output by 2^this.
-            static constexpr uint32_t kInfoRt[4] = {gr::XE_GPU_REG_RB_COLOR_INFO, gr::XE_GPU_REG_RB_COLOR1_INFO,
-                                                    gr::XE_GPU_REG_RB_COLOR2_INFO, gr::XE_GPU_REG_RB_COLOR3_INFO};
+            static constexpr uint32_t kInfoRt[4] = {uint32_t(rex::xenos::Register::RB_COLOR_INFO), uint32_t(rex::xenos::Register::RB_COLOR1_INFO),
+                                                    uint32_t(rex::xenos::Register::RB_COLOR2_INFO), uint32_t(rex::xenos::Register::RB_COLOR3_INFO)};
             const int32_t sesgo_rt = int32_t(r[kInfoRt[i]] << 6) >> 26;
             if (sesgo_rt) {
-              linea += fmt::format("/sesgo{}", sesgo_rt);
+              linea += std::format("/sesgo{}", sesgo_rt);
             }
           }
         }
@@ -2987,7 +2975,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         volcado_dibujos_.pop_front();
       }
     }
-    const bool variantes = repetir && n_texturas && elementos <= 6 && REXCVAR_GET(nfsmw_dk_perfil_variantes);
+    const bool variantes = repetir && n_texturas && elementos <= 6 && rex::x360::GetDekoSettings().perfil_variantes.Get();
     uint32_t veces[5] = {0, 1};
     uint32_t n_veces = repetir ? 2 : 1;
     if (variantes) {
@@ -3002,7 +2990,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     }
     // nfsmw_dk_perfil_barrera: the first draw of each pass (and every copy of the tests) is timed after the GPU has
     // finished everything before it, so no earlier work (a copy, a clear, a wait) is counted as the draw's.
-    const bool barrera = marcar && (dibujos_en_pase_ == 0) && REXCVAR_GET(nfsmw_dk_perfil_barrera);
+    const bool barrera = marcar && (dibujos_en_pase_ == 0) && rex::x360::GetDekoSettings().perfil_barrera.Get();
     for (uint32_t k = 0; k < n_veces; ++k) {
       const uint32_t vez = veces[k];
       const DkGpuAddr marca_vez = perfil_gpu_ + DkGpuAddr(perfil_marcas_.size()) * 32;
@@ -3057,9 +3045,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       for (uint32_t i = 0; i < 17; ++i) {
         float v[4];
         std::memcpy(v, r + kRegConstantesPs + i * 4, sizeof(v));
-        c += fmt::format(" c{}=({:.5g},{:.5g},{:.5g},{:.5g})", i, v[0], v[1], v[2], v[3]);
+        c += std::format(" c{}=({:.5g},{:.5g},{:.5g},{:.5g})", i, v[0], v[1], v[2], v[3]);
       }
-      REXLOG_INFO("[deko3d] perfil GPU: constantes del PS n{} en su primera prueba de variantes:{}", ps->numero, c);
+      REXLOG_CAT_INFO(rex::log::deko, "[deko3d] perfil GPU: constantes del PS n{} en su primera prueba de variantes:{}", ps->numero, c);
     }
     ++dibujos_en_pase_;
   }
@@ -3067,8 +3055,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // per tile): carried into the depth image's stencil (RestaurarEstencil), as the console reads that memory as depth.
   if (claves[0] && !claves[1] && !claves[2] && !claves[3] && (mascaras & 0xF) == 0x1 &&
       ((claves[0] >> 16) & 0xF) == 0 &&
-      uint32_t((claves[0] >> 24) & 0xFFF) == (r[gr::XE_GPU_REG_RB_DEPTH_INFO] & 0xFFF) && imagenes_pase_[0]) {
-    const uint32_t info_z = r[gr::XE_GPU_REG_RB_DEPTH_INFO];
+      uint32_t((claves[0] >> 24) & 0xFFF) == (r[uint32_t(rex::xenos::Register::RB_DEPTH_INFO)] & 0xFFF) && imagenes_pase_[0]) {
+    const uint32_t info_z = r[uint32_t(rex::xenos::Register::RB_DEPTH_INFO)];
     if (ImagenDk* z = DestinoProfundidad(info_z & 0xFFF, (info_z >> 16) & 0x1, pitch)) {
       DkScissor rect = tijera;
       if (ms_activo_) {  // the restore works in sample space (it ends the pass first)

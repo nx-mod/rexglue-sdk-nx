@@ -9,10 +9,10 @@
 // Not yet: the sampled re-check of stable textures, the per-frame check budget and the fingerprint thread (P4), and
 // cubemaps made of resolved faces (P3).
 
-#include <rex/cvar.h>
-#include <rex/graphics/xenos.h>
-#include <rex/logging.h>
-#include <rex/memory/utils.h>
+#include <rex/x360/deko/settings.h>
+#include <rex/xenos/register.h>
+#include <rex/x360/deko/log.h>
+#include <rex/memory/endian.h>
 
 // Inlined (same values as the library): the per-draw keys hash a few dozen bytes each, where an out-of-line call
 // costs more than the hash (see geometria.cpp).
@@ -21,45 +21,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <cstring>
 
 #include <rex/x360/deko/render.h>
 #include <rex/x360/xenos.h>
 
-REXCVAR_DEFINE_BOOL(nfsmw_nativo_mipmaps, true, "NFSMW",
-                    "Renderizador nativo: sube los niveles de mip que trae el juego (como en la Xbox 360). false: solo "
-                    "el nivel base, como antes de la build 136")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(deko_anisotropico_del_juego, true, "deko3d",
-                    "The anisotropic filtering the game asks for in each texture, as on the Xbox 360. false = trilinear")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(nfsmw_nativo_anisotropico, 0, "NFSMW",
-                     "Renderizador nativo (25/09, build 179): filtrado anisotropico de las texturas del mundo "
-                     "(samplers lineales con mips). 0 = como la Xbox 360 (trilineal, borroso de lado y a lo lejos); "
-                     "2, 4, 8 o 16 = mas nitido de lado, algo mas de GPU")
-    .range(0, 16)
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(nfsmw_nativo_texturas_mb_max, 512, "NFSMW",
-                     "Renderizador nativo: MB de la cache de texturas antes de soltar las que no se usan desde hace "
-                     "120 fotogramas (hasta quedar en el 75 %)")
-    .range(64, 2048);
-// The Vulkan path's texture checks, same names and defaults (nfsmw_nativo_dibujos.cpp is not in the deko3d build).
-REXCVAR_DEFINE_INT32(nfsmw_nativo_huellas_muestreo, 8, "NFSMW",
-                     "Renderizador nativo: las texturas ESTABLES se recomprueban con la huella de una muestra (primer y "
-                     "ultimo bloque de 4 KB y 1 de cada 8, base y mips) en vez de con todos sus bytes; si la muestra "
-                     "cambia se sigue por el camino completo. N = 1 de cada N recomprobaciones de cada textura sigue "
-                     "siendo completa, y las 3000 primeras hacen las dos huellas: con un solo desacuerdo se apaga solo. "
-                     "0 = siempre la huella completa")
-    .range(0, 64);
-REXCVAR_DEFINE_INT32(nfsmw_nativo_huellas_kb_fotograma, 6144, "NFSMW",
-                     "Renderizador nativo: KB de memoria del invitado que las comprobaciones de texturas estables "
-                     "pueden leer en un fotograma; las que no caben esperan 1-2 fotogramas (8 veces seguidas como "
-                     "mucho). Reparte las comprobaciones que coincidian en el mismo fotograma. 0 = sin limite");
 
 namespace rex::x360 {
 namespace {
 
-namespace xenos = rex::graphics::xenos;
+namespace xenos = rex::xenos;
 
 constexpr uint16_t kSwizzleRRRR = 0;
 constexpr uint16_t kSwizzleRGGG = (1 << 3) | (1 << 6) | (1 << 9);
@@ -453,8 +425,8 @@ uint32_t RenderDk::SamplerDe(const uint32_t* f, bool puntual) {
     }
   }
   // The fetch constant's own anisotropy (AnisoFilter: 1 to 5 = 1:1 to 16:1), as on the Xbox 360; the setting raises it.
-  static const uint32_t aniso_minimo = uint32_t(std::max(0, int32_t(REXCVAR_GET(nfsmw_nativo_anisotropico))));
-  static const bool aniso_del_juego = REXCVAR_GET(deko_anisotropico_del_juego);
+  static const uint32_t aniso_minimo = uint32_t(std::max(0, int32_t(rex::x360::GetDekoSettings().anisotropico.Get())));
+  static const bool aniso_del_juego = rex::x360::GetDekoSettings().anisotropico_del_juego.Get();
   const uint32_t campo_aniso = (f[3] >> 25) & 0x7;
   const uint32_t aniso =
       std::max(aniso_minimo, aniso_del_juego && campo_aniso >= 2 && campo_aniso <= 5 ? 1u << (campo_aniso - 1) : 0u);
@@ -490,7 +462,7 @@ bool RenderDk::LeerNivel(uint64_t direccion, bool mosaico, uint32_t pitch_bloque
   if (direccion + extremo > kMemoriaFisica) {
     return false;
   }
-  const uint8_t* origen = memoria_->TranslatePhysical(uint32_t(direccion));
+  const uint8_t* origen = memoria_.TranslatePhysical(uint32_t(direccion));
   if (!mosaico) {
     for (uint32_t y = 0; y < by; ++y) {
       std::memcpy(destino + size_t(y) * bx_host * tf.bytes,
@@ -529,7 +501,7 @@ bool RenderDk::LeerVolumen(const uint32_t* f, const FormatoDk& tf, uint32_t bloq
   if (direccion + extremo > kMemoriaFisica) {
     return false;
   }
-  const uint8_t* origen = memoria_->TranslatePhysical(uint32_t(direccion));
+  const uint8_t* origen = memoria_.TranslatePhysical(uint32_t(direccion));
   const size_t bytes_corte = size_t(bloques_x_host) * bloques_y_host * tf.bytes;
   for (uint32_t z = 0; z < fondo; ++z) {
     for (uint32_t y = 0; y < bloques_y; ++y) {
@@ -553,6 +525,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   alto_out = 0;
   puntual = false;
   valido_hasta = fotograma_;
+  const uint32_t primera = ((f[1] >> 12) << 12) & 0x1FFFFFFF;
+  rango_preparado_ = {primera, primera + 1};
   if ((f[0] & 0x3) != uint32_t(xenos::FetchConstantType::kTexture)) {
     return VaciaDe(tipo_shader);
   }
@@ -593,7 +567,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
       const uint64_t firma = uint64_t(base >> 12) | uint64_t(f[1] & 0x3F) << 20 | uint64_t(signos) << 26 |
                              uint64_t(exponente) << 34 | uint64_t(swizzle) << 40;
       if (firmas_lectura_.size() < 300 && firmas_lectura_.insert(firma).second) {
-        REXLOG_INFO("[deko3d] clase de lectura: {:08X} {}x{} formato {} signos {:02X} exponente {} swizzle {:03X}{}, "
+        REXLOG_CAT_INFO(rex::log::deko, "[deko3d] clase de lectura: {:08X} {}x{} formato {} signos {:02X} exponente {} swizzle {:03X}{}, "
                     "fotograma {}",
                     base, ancho_out, alto_out, f[1] & 0x3F, signos, int32_t(exponente << 26) >> 26, swizzle,
                     (base & 0x1FFFFFFF) == ultimo_frontal_ ? " FRONTAL" : "", fotograma_);
@@ -638,7 +612,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
 
   // Mip levels with the rules of GetSubresourcesFromFetchConstant: no mip address, no mips; the maximum clamped to the
   // size; without the base or with a minimum above 0, the base is not read. 3D textures: base only.
-  static const bool mipmaps = REXCVAR_GET(nfsmw_nativo_mipmaps);
+  static const bool mipmaps = rex::x360::GetDekoSettings().mipmaps.Get();
   const bool mosaico = (f[0] >> 31) & 0x1;
   const uint64_t dir_base = uint64_t(base) & 0x1FFFFFFF;
   const uint64_t dir_mips = uint64_t((f[5] >> 12) & 0x1FFFF) << 12;
@@ -702,6 +676,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   // the cube's layer once per frame, at the first draw that samples it (the Vulkan path does the same in its upload
   // command buffer, a frame later).
   if (cubo) {
+    rango_preparado_.second = uint32_t(std::min<uint64_t>(dir_base + 6 * zancada_cara, kMemoriaFisica));
     std::array<const ImagenDk*, 6> caras{};
     bool resueltas = true;
     for (uint32_t c = 0; c < 6 && resueltas; ++c) {
@@ -721,7 +696,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
         cubo_resuelto.bytes = uint64_t(ancho) * alto * 4 * 6;
         bytes_texturas_ += cubo_resuelto.bytes;
         ++texturas_creadas_;
-        REXLOG_INFO("[deko3d] cubo {:08X} {}x{} con sus caras resueltas", base, ancho, alto);
+        REXLOG_CAT_INFO(rex::log::deko, "[deko3d] cubo {:08X} {}x{} con sus caras resueltas", base, ancho, alto);
       }
       if (cubo_resuelto.fotograma != fotograma_) {
         cubo_resuelto.fotograma = fotograma_;
@@ -779,7 +754,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
     bytes_texturas_ += textura.bytes;
     ++texturas_creadas_;
     if (texturas_creadas_ <= 48) {
-      REXLOG_INFO("[deko3d] textura {:08X} {}x{} formato {} {} orden {} pitch {} swizzle {:03X}{}; niveles {}", base,
+      REXLOG_CAT_INFO(rex::log::deko, "[deko3d] textura {:08X} {}x{} formato {} {} orden {} pitch {} swizzle {:03X}{}; niveles {}", base,
                   ancho, alto, formato, mosaico ? "en mosaico" : "lineal", (f[1] >> 6) & 0x3,
                   ((f[0] >> 22) & 0x1FF) << 5, swizzle, cubo ? " (cubo)" : volumen ? " (3D)" : apilada ? " (pila como 3D)" : "", niveles);
     }
@@ -787,6 +762,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   const uint32_t ranura = VistaDe(textura.imagen, swizzle, tf.swizzle_host, gamma);
   // Until its next check nothing about it changes: the draws' per-fetch cache keeps the answer that long.
   auto listo = [&]() {
+    rango_preparado_.second = std::max(rango_preparado_.second, textura.rango_fin);
     valido_hasta = textura.siguiente > fotograma_ ? textura.siguiente - 1 : fotograma_;
     return ranura;
   };
@@ -842,11 +818,11 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
         return listo();
       };
       if (muestreo_huellas_ < 0) {
-        const int32_t cada = REXCVAR_GET(nfsmw_nativo_huellas_muestreo);
+        const int32_t cada = rex::x360::GetDekoSettings().huellas_muestreo.Get();
         muestreo_huellas_ = cada >= 2 ? std::min<int32_t>(cada, 64) : 0;
-        presupuesto_huellas_ = uint64_t(std::max(REXCVAR_GET(nfsmw_nativo_huellas_kb_fotograma), 0)) * 1024;
-        REXLOG_INFO("[deko3d] texturas estables: recomprobacion por muestreo {}; presupuesto {} KB por fotograma",
-                    muestreo_huellas_ ? fmt::format("SI, 1 de cada {} completa, las {} primeras con las dos huellas",
+        presupuesto_huellas_ = uint64_t(std::max(rex::x360::GetDekoSettings().huellas_kb_fotograma.Get(), 0)) * 1024;
+        REXLOG_CAT_INFO(rex::log::deko, "[deko3d] texturas estables: recomprobacion por muestreo {}; presupuesto {} KB por fotograma",
+                    muestreo_huellas_ ? std::format("SI, 1 de cada {} completa, las {} primeras con las dos huellas",
                                                     muestreo_huellas_, kMuestrasAComprobar)
                                       : std::string("no"),
                     presupuesto_huellas_ >> 10);
@@ -882,8 +858,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
       textura.aplazamientos = 0;
       bytes_huella_fotograma_ += bytes_huella;
       bytes_huella_ += bytes_huella;
-      const uint8_t* const crudo_base = memoria_->TranslatePhysical(uint32_t(dir_base));
-      const uint8_t* const crudo_mips = extension_mips ? memoria_->TranslatePhysical(uint32_t(dir_mips)) : nullptr;
+      const uint8_t* const crudo_base = memoria_.TranslatePhysical(uint32_t(dir_base));
+      const uint8_t* const crudo_mips = extension_mips ? memoria_.TranslatePhysical(uint32_t(dir_mips)) : nullptr;
       uint64_t muestra = 0;
       if (con_muestra) {
         muestra = HuellaMuestra(crudo_base, extension, 0);
@@ -916,7 +892,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
           // 0CB7D000). That address is rechecked whole from now on and the guard starts again for the rest; a
           // fifth such texture switches sampling off for all.
           const bool apagar = bases_sin_muestra_.size() >= kBasesSinMuestraMax;
-          REXLOG_WARN("[deko3d] la MUESTRA de la textura {:08X} {}x{} formato {} ({} KB de base y {} KB de mips) no "
+          REXLOG_CAT_WARN(rex::log::deko, "[deko3d] la MUESTRA de la textura {:08X} {}x{} formato {} ({} KB de base y {} KB de mips) no "
                       "vio un cambio que la huella completa si (tras {} recomprobaciones con las dos): {}",
                       base, ancho, alto, formato, extension >> 10, extension_mips >> 10, muestras_comprobadas_,
                       apagar ? "se APAGA el muestreo de huellas"
@@ -929,7 +905,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
           }
           textura.muestra_valida = false;
         } else if (muestras_comprobadas_ == kMuestrasAComprobar) {
-          REXLOG_INFO("[deko3d] muestreo de huellas: {} recomprobaciones con las dos huellas, ningun desacuerdo; sigue "
+          REXLOG_CAT_INFO(rex::log::deko, "[deko3d] muestreo de huellas: {} recomprobaciones con las dos huellas, ningun desacuerdo; sigue "
                       "con 1 de cada {} completa",
                       muestras_comprobadas_, muestreo_huellas_);
         }
@@ -1127,7 +1103,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
 // back under 75 % (a texture in use is checked at least every 39 frames). The game streams the city into new
 // addresses: without a limit the cache grew ~20 MB every 40 s of racing (docs/native-renderer.md).
 void RenderDk::SoltarTexturasSiHaceFalta() {
-  const uint64_t limite = uint64_t(REXCVAR_GET(nfsmw_nativo_texturas_mb_max)) << 20;
+  const uint64_t limite = uint64_t(rex::x360::GetDekoSettings().texturas_mb_max.Get()) << 20;
   if (bytes_texturas_ <= limite) {
     return;
   }
@@ -1146,8 +1122,8 @@ void RenderDk::SoltarTexturasSiHaceFalta() {
     }
   }
   if (soltadas) {
-    ++generacion_texturas_;  // the per-fetch cache may name them
-    REXLOG_INFO("[deko3d] texturas: {} soltadas ({} MB); quedan {} ({} MB)", soltadas, bytes >> 20, texturas_.size(),
+    CambianTexturas(0, UINT32_MAX);  // the per-fetch cache may name them
+    REXLOG_CAT_INFO(rex::log::deko, "[deko3d] texturas: {} soltadas ({} MB); quedan {} ({} MB)", soltadas, bytes >> 20, texturas_.size(),
                 bytes_texturas_ >> 20);
   }
 }

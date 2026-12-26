@@ -1,6 +1,6 @@
 /**
  * @file        codegen/file_io.h
- * @brief       Content-addressed output writing shared by the codegen writers
+ * @brief       Output writing that skips unchanged files, and the text form of a path
  *
  * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
  *              All rights reserved.
@@ -11,46 +11,44 @@
 
 #pragma once
 
-#include <cstdio>
+#include <algorithm>
 #include <filesystem>
-#include <optional>
 #include <string>
 #include <string_view>
 
-#include <rex/filesystem.h>
+#include <rex/platform/file.h>
+#include <rex/string/text.h>
+#include <rex/types.h>
 
 namespace rex::codegen {
 
-inline std::optional<std::string> ReadFileBytes(const std::filesystem::path& path) {
-  FILE* f = rex::filesystem::OpenFile(path, "rb");
-  if (!f)
-    return std::nullopt;
-  std::string buf;
-  char chunk[64 * 1024];
-  size_t got = 0;
-  while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0) {
-    buf.append(chunk, got);
-  }
-  fclose(f);
-  return buf;
-}
+enum class WriteOutcome : u8 { kFailed, kUnchanged, kWritten };
 
-inline bool WriteFileBytes(const std::filesystem::path& path, std::string_view content) {
-  FILE* f = rex::filesystem::OpenFile(path, "wb");
-  if (!f)
-    return false;
-  size_t wrote = fwrite(content.data(), 1, content.size(), f);
-  return fclose(f) == 0 && wrote == content.size();
-}
-
-enum class WriteOutcome { Failed, Unchanged, Written };
-
-/// Leaves the file untouched when it already holds `content`, so an unchanged
-/// output keeps its mtime and does not retrigger a build.
+/**
+ * Writes a file only when its bytes differ, so an unchanged output keeps its mtime and does not
+ * retrigger a build.
+ *
+ * @return Unchanged, Written or Failed.
+ */
 inline WriteOutcome WriteIfChanged(const std::filesystem::path& path, std::string_view content) {
-  if (auto existing = ReadFileBytes(path); existing && *existing == content)
-    return WriteOutcome::Unchanged;
-  return WriteFileBytes(path, content) ? WriteOutcome::Written : WriteOutcome::Failed;
+  if (auto existing = rex::platform::ReadHostFile(path);
+      existing && std::string_view(reinterpret_cast<const char*>(existing->data()),
+                                   existing->size()) == content) {
+    return WriteOutcome::kUnchanged;
+  }
+  return rex::platform::WriteHostFile(path, content) ? WriteOutcome::kWritten
+                                                     : WriteOutcome::kFailed;
+}
+
+/**
+ * Converts a host path to UTF-8 with forward slashes.
+ *
+ * @return The path as UTF-8 text.
+ */
+inline std::string PathToGenericUTF8(const std::filesystem::path& path) {
+  std::string text = rex::string::PathToUTF8(path);
+  std::ranges::replace(text, static_cast<char>(std::filesystem::path::preferred_separator), '/');
+  return text;
 }
 
 }  // namespace rex::codegen

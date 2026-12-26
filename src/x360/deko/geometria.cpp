@@ -141,7 +141,7 @@ bool AlmacenGeometria::Terminado(uint64_t trabajo) {
 
 void AlmacenGeometria::NuevoTrabajo(uint64_t trabajo_abierto) {
   trabajo_abierto_ = trabajo_abierto;
-  ++epoca_;
+  Olvidar();
   if (!activo()) {
     return;
   }
@@ -162,7 +162,7 @@ void AlmacenGeometria::NuevoTrabajo(uint64_t trabajo_abierto) {
 
 void AlmacenGeometria::NuevoFotograma(uint64_t fotograma) {
   fotograma_ = fotograma;
-  ++epoca_;
+  Olvidar();
   if (activo() && fotograma_ - barrido_ >= 128) {
     barrido_ = fotograma_;
     Barrer();
@@ -204,7 +204,7 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
     e.datos = direccion;
     e.bytes = bytes;
     e.modo = modo;
-  } else if (e.epoca == epoca_) {
+  } else if (Vigente(e)) {
     // Already checked in this epoch: its answer holds.
     if (e.tam) {
       ++estadisticas_.aciertos;

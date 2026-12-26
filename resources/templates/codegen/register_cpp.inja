@@ -1,18 +1,16 @@
-//=============================================================================
 // ReXGlue Generated - {{ project }} Function Registration
-//=============================================================================
 
-#include "{{ project }}_init.h"
-#include <rex/system/function_dispatcher.h>
+#include "{{ init_include }}"
+#include <rex/kernel/function_dispatcher.h>
+#include <rex/kernel/module.h>
 
-{% for imp in module_imports %}{% if loop.is_first %}// Imports from other guest DLLs: no kernel export resolves them, and the loader does not patch
-// their thunks. Each resolves the export once and enters it like any indirect call.
-{% endif %}DEFINE_REX_FUNC({{ imp.name }}) {
-  static uint32_t target = rex::runtime::ResolveModuleImport("{{ imp.library }}", {{ imp.ordinal }});
-  REX_CALL_INDIRECT_FUNC(target);
+{% for fn in functions %}{% if fn.is_module_import %}
+DEFINE_REX_FUNC({{ fn.name }}) {
+  static rex::kernel::ModuleImport target{"{{ fn.import_library }}", {{ fn.import_ordinal }}};
+  rex::kernel::ResolveModuleImport(target)(ctx, base);
 }
-
-{% endfor %}{% if is_dll %}
+{% endif %}{% endfor %}
+{% if is_dll %}
 #ifdef _WIN32
 #define REX_MODULE_EXPORT __declspec(dllexport)
 #else
@@ -20,9 +18,9 @@
 #endif
 
 extern "C" REX_MODULE_EXPORT
-void ReXModule_Register(rex::runtime::IModuleRegistrar* registrar) {
+void ReXRegisterModule(rex::kernel::IFunctionRegistrar* registrar) {
 {% else %}
-void {{ project }}_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar) {
+void {{ register_function }}(rex::kernel::IFunctionRegistrar* registrar) {
 {% endif %}
 {% for fn in functions %}{% if not fn.below_code_base or fn.is_import %}  registrar->SetFunction({{ fn.address }}, {{ fn.name }});
 {% endif %}{% endfor %}}
@@ -31,7 +29,7 @@ void {{ project }}_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar) 
 // The runtime uses this baked layout for the dispatch table. It must match the
 // constants used by this module's REX_LOOKUP_FUNC macro.
 extern "C" REX_MODULE_EXPORT
-const rex::PPCImageInfo* ReXModule_GetImageInfo() {
-  return &PPCImageConfig;
+const rex::ppc::PPCImage* ReXGetModuleImage() {
+  return &{{ image_name }};
 }
 {% endif %}

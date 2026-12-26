@@ -12,6 +12,7 @@
 #include <memory>
 
 #include <rex/x360/destinos.h>
+#include <rex/x360/guest_physical.h>
 #include <rex/x360/render_hooks.h>
 
 // Forward-declare in the SDK namespace (rex::deko3d) and import, so this is the real SDK type, not a phantom
@@ -25,7 +26,7 @@ namespace deko = ::rex::deko3d;
 namespace rex::x360 {
 
 std::unique_ptr<DestinosNativos> CrearDestinosDeko3d(deko::ProveedorDeko3d* proveedor,
-                                                     rex::memory::Memory* memoria,
+                                                     rex::x360::GuestPhysical memoria,
                                                      rex::x360::RenderHooks& hooks = rex::x360::HooksPorDefecto());
 
 }  // namespace rex::x360

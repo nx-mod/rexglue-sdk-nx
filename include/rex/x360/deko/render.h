@@ -27,6 +27,7 @@
 #include <set>
 #include <cstdint>
 #include <deque>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -39,11 +40,9 @@
 #include <rex/x360/deko/geometria.h>
 #include <rex/ui/deko3d/nucleo.h>
 #include <rex/x360/destinos.h>
+#include <rex/x360/guest_physical.h>
 #include <rex/x360/vertices_dedupe.h>
 
-namespace rex::memory {
-class Memory;
-}
 
 // Forward-declare in the SDK namespace (rex::deko3d) and import, so these are the real SDK types, not phantoms
 // local to nfsmw::deko that would shadow them (as happened with Nucleo).
@@ -59,7 +58,7 @@ namespace rex::x360 {
 using ::rex::x360::EntradaShader;
 
 // Deferred log from the renderer; the game's hooks decide where it goes (used in RenderDk methods, where hooks_ exists).
-#define X360_INFORME(...) hooks_.Informe(fmt::format(__VA_ARGS__))
+#define X360_INFORME(...) hooks_.Informe(std::format(__VA_ARGS__))
 
 // An image of the renderer: a render target, a resolved texture or a game texture.
 struct ImagenDk {
@@ -159,13 +158,13 @@ struct EntradaVerticesDk {
 
 class RenderDk final : public DestinosNativos {
  public:
-  RenderDk(deko::ProveedorDeko3d& proveedor, rex::memory::Memory* memoria,
+  RenderDk(deko::ProveedorDeko3d& proveedor, rex::x360::GuestPhysical memoria,
            rex::x360::RenderHooks& hooks = rex::x360::HooksPorDefecto());
   ~RenderDk() override;
 
   // ---- DestinosNativos (nfsmw_dk_destinos.cpp, except Dibujar)
   bool Copiar(const RegistrosCopia& registros) override;
-  bool Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swap, uint32_t ancho, uint32_t alto) override;
+  bool Presentar(rex::gpu::Presenter* presentador, const TexturaSwap& swap, uint32_t ancho, uint32_t alto) override;
   void RampaGamma(const std::array<std::array<uint16_t, 3>, 256>& rampa) override;
   void EmpezarOclusion(uint32_t base) override { (void)base; }
   bool TerminarOclusion(uint32_t base, uint64_t& muestras) override {
@@ -440,6 +439,10 @@ class RenderDk final : public DestinosNativos {
     // What each buffer reads per vertex (GlslDeko's zancada_vf / minimo_vf / maximo_vf); stride 0 = the whole buffer.
     std::array<uint32_t, 16> zancada_vf{};
     std::array<int32_t, 16> minimo_vf{}, maximo_vf{};
+    // The storage buffers it can read as hardware attributes instead, and that vertex state (kSpecAtributos).
+    uint32_t buffers_atributos = 0;
+    std::unique_ptr<EntradaVerticesDk> por_atributos;
+    const DkShader* con_atributos = nullptr;  // the loaded shader that does
     bool exporta = false;  // a vertex shader that writes memory (memory export)
     bool exporta_cruda = false;  // it stores its exports unpacked (xeno_memexport_crudo)
   };
@@ -589,7 +592,7 @@ class RenderDk final : public DestinosNativos {
 
   deko::ProveedorDeko3d& proveedor_;
   deko::Compilador& compilador_;
-  rex::memory::Memory* memoria_;
+  rex::x360::GuestPhysical memoria_;
   rex::x360::RenderHooks& hooks_;  // the game's effects and image settings (default: none)
   deko::Nucleo nucleo_;  // the ring thread's
 
@@ -626,7 +629,6 @@ class RenderDk final : public DestinosNativos {
   DkGpuAddr lectura_gpu_ = 0;
   uint64_t lecturas_hechas_ = 0, lecturas_escritas_ = 0, lecturas_sin_sitio_ = 0;
   uint64_t siguiente_aviso_exposicion_ = 0;
-  uint32_t escribir_vista_exposicion_ = 0;  // [vistas] diagnostic: the address to compare through the CPU's views
   std::array<uint64_t, 2048> dueno_baldosa_{};  // clave_edram of each EDRAM tile's last writer (0: none)
   uint64_t pase_numero_ = 0;  // every EmpezarPase (g_.pase_serie restarts with OlvidarEstado)
   uint64_t marcado_serie_ = ~uint64_t(0);
@@ -708,9 +710,32 @@ class RenderDk final : public DestinosNativos {
     uint64_t valido_hasta = 0;
     uint64_t generacion = 0;
     uint32_t ranura = 0, sampler = 0, ancho = 0, alto = 0;
+    uint32_t inicio = 0, fin = 0;  // the guest bytes the answer depends on
   };
   std::array<CacheFetch, 512> cache_fetch_{};
-  uint64_t generacion_texturas_ = 1;  // goes up when a resolved texture appears or changes size
+  // Goes up when what some addresses sample changes: a resolved texture appears, changes size or swaps its image, or an
+  // export writes there. The last changes are kept, so the cache only asks again about the textures over them.
+  uint64_t generacion_texturas_ = 1;
+  std::array<std::pair<uint32_t, uint32_t>, 64> cambios_texturas_{};  // generation g's bytes, at g % 64
+  void CambianTexturas(uint32_t inicio, uint32_t fin) {
+    ++generacion_texturas_;
+    cambios_texturas_[generacion_texturas_ % cambios_texturas_.size()] = {inicio, fin};
+  }
+  bool SinCambios(CacheFetch& cache) const {
+    if (!cache.generacion || generacion_texturas_ - cache.generacion > cambios_texturas_.size()) {
+      return false;
+    }
+    for (uint64_t g = cache.generacion + 1; g <= generacion_texturas_; ++g) {
+      const auto& [inicio, fin] = cambios_texturas_[g % cambios_texturas_.size()];
+      if (inicio < cache.fin && cache.inicio < fin) {
+        return false;
+      }
+    }
+    cache.generacion = generacion_texturas_;
+    return true;
+  }
+  std::pair<uint32_t, uint32_t> rango_preparado_{};  // PrepararTextura's last answer: the guest bytes it depends on
+  uint64_t texturas_preparadas_ = 0, informe_texturas_preparadas_ = 0, informe_generacion_texturas_ = 0;
 
   // Shaders
   std::unordered_map<const EntradaShader*, InfoShader> info_shaders_;
@@ -952,7 +977,7 @@ class RenderDk final : public DestinosNativos {
   std::array<uint64_t, kGpuCategorias> informe_categorias_{};
 };
 
-std::unique_ptr<DestinosNativos> CrearDestinosDeko3d(deko::ProveedorDeko3d* proveedor, rex::memory::Memory* memoria,
+std::unique_ptr<DestinosNativos> CrearDestinosDeko3d(deko::ProveedorDeko3d* proveedor, rex::x360::GuestPhysical memoria,
                                                     rex::x360::RenderHooks& hooks);  // default in nfsmw_dk_destinos.h
 
 }  // namespace rex::x360

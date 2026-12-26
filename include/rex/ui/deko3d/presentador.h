@@ -1,6 +1,6 @@
 // rex::deko3d (from nfsmw-nx): the SDK's presentation interfaces on deko3d (docs/HowToDeko3d.md, P1). Switch only.
 //
-// ReXApp only talks to rex::ui::GraphicsProvider, Presenter and ImmediateDrawer, so the deko3d build brings its own:
+// The Xenos graphics driver presents through rex::gpu::GraphicsProvider, Presenter and OverlayDrawer:
 //   ProveedorDeko3d     owns the device and its queue (Dispositivo) and the shader compile worker (Compilador);
 //   PresentadorDeko3d   the guest output mailbox images, the swapchain on the window's NWindow, and painting: the
 //                       guest output scaled with letterboxing (GetGuestOutputPaintFlow), then the UI drawers;
@@ -14,15 +14,16 @@
 
 #pragma once
 
-#include <rex/ui/graphics_provider.h>
-#include <rex/ui/immediate_drawer.h>
-#include <rex/ui/presenter.h>
+#include "gpu/xenos/host/graphics_provider.h"
+#include "gpu/xenos/host/immediate_drawer.h"
+#include "gpu/xenos/host/presenter.h"
 
 #include <deko3d.h>
 
 #include <array>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include <rex/ui/deko3d/compilador.h>
 #include <rex/ui/deko3d/nucleo.h>
@@ -33,7 +34,7 @@ namespace rex::deko3d {
 // their precision.
 inline constexpr DkImageFormat kFormatoSalida = DkImageFormat_RGB10A2_Unorm;
 
-class ContextoSalidaDeko3d final : public rex::ui::Presenter::GuestOutputRefreshContext {
+class ContextoSalidaDeko3d final : public rex::gpu::Presenter::GuestOutputRefreshContext {
  public:
   ContextoSalidaDeko3d(bool& is_8bpc_out_ref, DkImage& imagen, uint32_t ancho, uint32_t alto, uint64_t version)
       : GuestOutputRefreshContext(is_8bpc_out_ref), imagen_(imagen), ancho_(ancho), alto_(alto), version_(version) {}
@@ -51,7 +52,7 @@ class ContextoSalidaDeko3d final : public rex::ui::Presenter::GuestOutputRefresh
   uint64_t version_;
 };
 
-class ProveedorDeko3d final : public rex::ui::GraphicsProvider {
+class ProveedorDeko3d final : public rex::gpu::GraphicsProvider {
  public:
   // The device, the queue and the compile worker. A deko3d failure ends the process (rex/ui/deko3d/nucleo.h).
   static std::unique_ptr<ProveedorDeko3d> Crear();
@@ -60,10 +61,10 @@ class ProveedorDeko3d final : public rex::ui::GraphicsProvider {
   Dispositivo& dispositivo() { return dispositivo_; }
   Compilador& compilador() { return *compilador_; }
 
-  std::unique_ptr<rex::ui::Presenter> CreatePresenter(
-      rex::ui::Presenter::HostGpuLossCallback host_gpu_loss_callback =
-          rex::ui::Presenter::FatalErrorHostGpuLossCallback) override;
-  std::unique_ptr<rex::ui::ImmediateDrawer> CreateImmediateDrawer() override;
+  std::unique_ptr<rex::gpu::Presenter> CreatePresenter(
+      const rex::gpu::XenosGraphicsDriverBase& driver,
+      rex::gpu::Presenter::HostGPULossCallback host_gpu_loss_callback) override;
+  std::unique_ptr<rex::gpu::OverlayDrawer> CreateImmediateDrawer() override;
 
  private:
   ProveedorDeko3d() = default;
@@ -71,9 +72,11 @@ class ProveedorDeko3d final : public rex::ui::GraphicsProvider {
   std::unique_ptr<Compilador> compilador_;
 };
 
-}  // namespace rex::deko3d
+// The latest guest output as R8 G8 B8 X8 rows without padding, for the PNG captures. Any thread may call it.
+struct ImagenCapturada {
+  uint32_t ancho = 0, alto = 0;
+  std::vector<uint8_t> datos;
+};
+bool CapturarSalida(rex::gpu::Presenter& presentador, ImagenCapturada& imagen);
 
-// NFS's renderer code (nfsmw_pal/src/nfsmw_dk_*) still names these nfsmw::deko::..., until it is renamed.
-namespace nfsmw::deko {
-using namespace ::rex::deko3d;
-}  // namespace nfsmw::deko
+}  // namespace rex::deko3d

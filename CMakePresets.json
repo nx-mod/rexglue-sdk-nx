@@ -7,7 +7,7 @@
     },
     "configurePresets": [
         {
-            "name": "windows-base",
+            "name": "win-base",
             "hidden": true,
             "generator": "Ninja Multi-Config",
             "binaryDir": "${sourceDir}/out/build/${presetName}",
@@ -21,6 +21,7 @@
                 "CMAKE_CROSS_CONFIGS": "all",
                 "CMAKE_DEFAULT_BUILD_TYPE": "Debug",
                 "CMAKE_DEFAULT_CONFIGS": "all",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
                 "CMAKE_INSTALL_PREFIX": "${sourceDir}/out/install/${presetName}"
             },
             "condition": {
@@ -44,6 +45,7 @@
                 "CMAKE_CROSS_CONFIGS": "all",
                 "CMAKE_DEFAULT_BUILD_TYPE": "Debug",
                 "CMAKE_DEFAULT_CONFIGS": "all",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
                 "CMAKE_INSTALL_PREFIX": "${sourceDir}/out/install/${presetName}"
             },
             "condition": {
@@ -67,6 +69,7 @@
                 "CMAKE_CROSS_CONFIGS": "all",
                 "CMAKE_DEFAULT_BUILD_TYPE": "Debug",
                 "CMAKE_DEFAULT_CONFIGS": "all",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
                 "CMAKE_INSTALL_PREFIX": "${sourceDir}/out/install/${presetName}",
                 "CMAKE_OSX_ARCHITECTURES": "x86_64"
             },
@@ -77,9 +80,9 @@
             }
         },
         {
-            "name": "windows-arm64-base",
+            "name": "win-arm64-base",
             "hidden": true,
-            "inherits": "windows-base",
+            "inherits": "win-base",
             "cacheVariables": {
                 "CMAKE_C_FLAGS": "-march=armv8-a",
                 "CMAKE_CXX_FLAGS": "-march=armv8-a"
@@ -108,13 +111,13 @@
             "name": "win-amd64",
             "displayName": "Windows AMD64",
             "description": "Multi-config build for Windows AMD64 using Clang",
-            "inherits": "windows-base"
+            "inherits": "win-base"
         },
         {
             "name": "win-arm64",
             "displayName": "Windows ARM64",
             "description": "Multi-config build for Windows ARM64 using Clang",
-            "inherits": "windows-arm64-base"
+            "inherits": "win-arm64-base"
         },
         {
             "name": "linux-amd64",
@@ -123,10 +126,44 @@
             "inherits": "linux-base"
         },
         {
+            "name": "linux-amd64-tsan",
+            "displayName": "Linux AMD64 ThreadSanitizer",
+            "description": "Multi-config build for Linux AMD64 using Clang with ThreadSanitizer",
+            "inherits": "linux-amd64",
+            "cacheVariables": {
+                "REXGLUE_ENABLE_TSAN": "ON"
+            }
+        },
+        {
             "name": "linux-arm64",
             "displayName": "Linux ARM64",
             "description": "Multi-config build for Linux ARM64 using Clang",
             "inherits": "linux-arm64-base"
+        },
+        {
+            "name": "android-arm64-base",
+            "hidden": true,
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/out/build/${presetName}",
+            "cacheVariables": {
+                "CMAKE_TOOLCHAIN_FILE": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake",
+                "ANDROID_ABI": "arm64-v8a",
+                "ANDROID_PLATFORM": "android-34",
+                "ANDROID_STL": "c++_shared",
+                "CMAKE_CXX_STANDARD": "23",
+                "CMAKE_CONFIGURATION_TYPES": "Debug;Release;RelWithDebInfo",
+                "CMAKE_CROSS_CONFIGS": "all",
+                "CMAKE_DEFAULT_BUILD_TYPE": "Debug",
+                "CMAKE_DEFAULT_CONFIGS": "all",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "CMAKE_INSTALL_PREFIX": "${sourceDir}/out/install/${presetName}"
+            }
+        },
+        {
+            "name": "android-arm64",
+            "displayName": "Android ARM64",
+            "description": "Multi-config cross build for Android ARM64 with the NDK",
+            "inherits": "android-arm64-base"
         },
         {
             "name": "mac-amd64",
@@ -188,6 +225,11 @@
             "configuration": "RelWithDebInfo"
         },
         {
+            "name": "linux-amd64-tsan",
+            "configurePreset": "linux-amd64-tsan",
+            "configuration": "Debug"
+        },
+        {
             "name": "linux-arm64-debug",
             "configurePreset": "linux-arm64",
             "configuration": "Debug"
@@ -201,6 +243,16 @@
             "name": "linux-arm64-relwithdebinfo",
             "configurePreset": "linux-arm64",
             "configuration": "RelWithDebInfo"
+        },
+        {
+            "name": "android-arm64-debug",
+            "configurePreset": "android-arm64",
+            "configuration": "Debug"
+        },
+        {
+            "name": "android-arm64-release",
+            "configurePreset": "android-arm64",
+            "configuration": "Release"
         },
         {
             "name": "mac-amd64-debug",
@@ -278,6 +330,11 @@
             "name": "linux-amd64-relwithdebinfo",
             "configurePreset": "linux-amd64",
             "configuration": "RelWithDebInfo"
+        },
+        {
+            "name": "linux-amd64-tsan",
+            "configurePreset": "linux-amd64-tsan",
+            "configuration": "Debug"
         },
         {
             "name": "linux-arm64-debug",
