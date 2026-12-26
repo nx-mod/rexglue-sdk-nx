@@ -46,6 +46,7 @@ struct GlslDeko {
   // What each of those reads around vertex i (the translator's "// xeno_vf" lines): dwords i * stride + [min, max).
   // Stride 0 = unknown or mixed: the whole buffer.
   std::array<uint32_t, 16> zancada_vf{};
+  uint32_t vf_calculados = 0;  // bindings read at a computed index: the whole buffer (their stride is 0)
   std::array<int32_t, 16> minimo_vf{}, maximo_vf{};
   std::string error;
   // Shapes that compile but that uam is known to get wrong (HowToDeko3d.md, section 6): a dynamic component
@@ -87,11 +88,21 @@ uint32_t MascaraEspecializacion(std::span<const uint32_t> espirv);
  * Every vertex shader output stays (no `salidas`): the translator writes at most 16 and uam drops the dead ones only
  * as far as it can without linking.
  */
-GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especializacion);
+GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especializacion, uint64_t firmadas = 0);
 
 // The specialization bits the translator's GLSL reads (shader_common.glsl): 1/size for both stages, the alpha test
 // and its function for pixel shaders.
 uint32_t MascaraTraductor(bool vertices);
+
+// A specialization bit of GlslDeTraductor's pixel shaders alone (the prelude does not know it): none of the draw's
+// textures has a signed or biased channel but those of the slots in `firmadas`, and only they keep the sign code
+// (xeno_signos). It was more than half of the compiled code of Halo 3's dearest pixel shaders.
+// The high half of `firmadas` is the slots whose fetch constant scales what it reads (exp_adjust): the exponent is in
+// bits 10-15 of the slot's sign word.
+constexpr uint32_t kSpecSinSignos = 1u << 10;
+// Specialization bit of a vertex shader drawn as triangle patches (Halo 3's water): r0.xyz is the point's place in the
+// patch and r1.x the patch, unpacked from the index the renderer makes (patch << 16 | u << 8 | v, in 240ths).
+constexpr uint32_t kSpecParche = 1u << 11;
 
 }  // namespace rex::deko3d
 

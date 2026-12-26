@@ -41,6 +41,8 @@ struct RegistrosCopia {
   uint32_t pa_su_vtx_cntl = 0;
   // Fetch constant 0 as vertices: the copy rectangle (D3D9 puts it there).
   uint32_t fetch_vertices[2] = {};
+  // A tiling strip taken at full height: a rectangle of rows 0..franja becomes 0..franja_total (0 = as it is).
+  uint32_t franja = 0, franja_total = 0;
 };
 
 // Fetch constant 0 as a texture at the time of the Swap: VdSwap writes it.

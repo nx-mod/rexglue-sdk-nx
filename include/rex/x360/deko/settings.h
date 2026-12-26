@@ -255,6 +255,33 @@ class DekoSettings final : public SettingOwner {
       "Renderizador nativo: KB de memoria del invitado que las comprobaciones de texturas estables "
       "pueden leer en un fotograma; las que no caben esperan 1-2 fotogramas (8 veces seguidas como "
       "mucho). Reparte las comprobaciones que coincidian en el mismo fotograma. 0 = sin limite");
+  REX_SETTING(bool, export_esperar, false,
+              "Diagnostic: a draw that reads what an earlier frame's memory export writes waits for "
+              "the GPU to finish that frame, instead of reading the state before it. Slow",
+              kInitOnly);
+  REX_SETTING(bool, frontal_10_bits, true,
+              "The 2_10_10_10 front buffer in 10 bits a channel, as on the Xbox 360, instead of 8: a "
+              "game that draws its last frame into the next one adds up the rounding",
+              kInitOnly);
+  REX_SETTING(bool, export_cpu, true,
+              "Draws whose vertex shader writes guest memory (Halo 3's particles and water detail) "
+              "run on the CPU, so the draws after them read what they wrote. false = on the GPU, a "
+              "few frames late",
+              kInitOnly);
+  REX_SETTING(bool, parches, true,
+              "Triangle patches with adaptive tessellation (Halo 3's water). false = not drawn",
+              kInitOnly);
+  REX_SETTING(bool, exponente_texturas, true,
+              "The power of two by which a texture's fetch constant scales what is read "
+              "(exp_adjust), as on the Xbox 360. Needs sin_codigo_de_signos",
+              kInitOnly);
+  REX_SETTING(bool, sin_codigo_de_signos, true,
+              "Pixel shaders with the signed-texture code only for the draw's textures that have "
+              "signs: the same image, less code. false = the general version always");
+  REX_SETTING(bool, anisotropico_del_juego, true,
+              "The anisotropic filtering the game asks for in each texture, as on the Xbox 360. "
+              "false = trilinear",
+              kInitOnly);
 };
 
 /** The settings of the process. The driver module registers them. */

@@ -317,6 +317,7 @@ if (REXGLUE_PLATFORM_SWITCH)
     ${REXGLUE_ROOT}/src/ui/deko3d/presentador.cpp
     ${REXGLUE_ROOT}/src/x360/deko/destinos.cpp
     ${REXGLUE_ROOT}/src/x360/deko/dibujos.cpp
+    ${REXGLUE_ROOT}/src/x360/deko/export_cpu.cpp
     ${REXGLUE_ROOT}/src/x360/deko/geometria.cpp
     ${REXGLUE_ROOT}/src/x360/deko/settings.cpp
     ${REXGLUE_ROOT}/src/x360/deko/texturas.cpp

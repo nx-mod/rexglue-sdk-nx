@@ -194,6 +194,12 @@ int Dispositivo::Adquirir(DkSwapchain cadena) {
   int imagen = 0;
   DkFence valla;
   dkSwapchainAcquireImage(cadena, &imagen, &valla);
+  // Here on the CPU: the display gives the image back at a refresh, and with the wait in the queue the GPU stood
+  // still until then, the game's next frame behind it (~10 ms a frame when a frame was painted twice, as with the
+  // UI drawers' repaints).
+  if (dkFenceWait(&valla, 100'000'000ll) == DkResult_Success) {
+    return imagen;
+  }
   std::lock_guard<std::mutex> cerrojo(candado_);
   ComprobarCola("esperar una imagen de la cadena");
   dkQueueWaitFence(cola_, &valla);

@@ -218,15 +218,18 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
   }
   e.epoca = epoca_;
   // A stored range with its phase hashes: one eighth of its lines (rotating, so every line is read at least once
-  // every kFases frames) plus the first and the last. The guard: the first kMuestrasGuardia sampled checks also hash
-  // everything, and one disagreement switches sampling off.
-  if (e.tam && e.fases_validas && muestreo_) {
+  // every kFases frames) plus the first and the last. Only ranges that have stayed the same for a while, and never
+  // again one whose sample missed a change: a single one used to switch sampling off for all, and the game's 7 MB a
+  // frame were hashed whole from then on.
+  if (e.tam && e.fases_validas && muestreo_ && !e.sin_muestra && e.estables >= kEstables) {
     const uint32_t fase = uint32_t((fotograma_ + (e.datos >> 6)) % kFases);
     uint64_t leidos = 0;
     const bool muestra_igual = HuellaFase(datos, bytes, fase, leidos) == e.fases[fase];
     estadisticas_.bytes_huella += leidos;
     ++estadisticas_.muestreos;
-    if (muestra_igual && estadisticas_.muestreos > kMuestrasGuardia) {
+    const bool auditar =
+        estadisticas_.muestreos <= kMuestrasGuardia || estadisticas_.muestreos % kAuditoria == 0;
+    if (muestra_igual && !auditar) {
       e.cambios = 0;
       ++estadisticas_.aciertos;
       estadisticas_.bytes_aciertos += bytes;
@@ -243,10 +246,12 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
         return {&e, gpu_ + e.offset, e.vmin, e.vmax};
       }
       ++estadisticas_.desacuerdos;
-      muestreo_ = false;
-      Registro("[dk] geometria: la MUESTRA de un rango de %u bytes no vio un cambio que la huella completa si: se APAGA "
-               "el muestreo (tras %llu comprobaciones por muestra)",
-               bytes, static_cast<unsigned long long>(estadisticas_.muestreos));
+      e.sin_muestra = true;
+      muestreo_ = estadisticas_.desacuerdos <= kMaxDesacuerdos;
+      Registro("[dk] geometria: la muestra de un rango de %u bytes no vio un cambio que la huella completa si: ese "
+               "rango, siempre completo%s (%llu comprobaciones por muestra)",
+               bytes, muestreo_ ? "" : "; demasiados: se APAGA el muestreo",
+               static_cast<unsigned long long>(estadisticas_.muestreos));
     }
     // The sample changed (or disagreed): the whole path below decides.
   }
@@ -266,6 +271,7 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
       std::copy(fases, fases + kFases, e.fases);
     }
     e.cambios = 0;
+    ++e.estables;
     if (e.tam) {
       ++estadisticas_.aciertos;
       estadisticas_.bytes_aciertos += bytes;
@@ -282,6 +288,7 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
   }
   // Changed: a new block next time it is stable; changing again, to the ring for a while.
   ++estadisticas_.cambios;
+  e.estables = 0;
   e.huella = huella;
   e.fases_validas = con_fases;
   std::copy(fases, fases + kFases, e.fases);

@@ -76,7 +76,7 @@ inline bool DestinoComoRgba8(uint32_t formato) {
 // 2_10_10_10 (7, 54), Halo 3's frontbuffer, and 16_16_16_16 and its float (26, 32), with the same loss.
 inline bool CopiaComoRgba8(uint32_t formato) {
   return formato == 6 || formato == 14 || formato == 50 || formato == 7 || formato == 54 || formato == 26 ||
-         formato == 32;
+         formato == 32 || formato == 31;
 }
 
 // Formats whose values leave 0..1, held as RGBA16F on the host instead of RGBA8: the 64-bit render targets
@@ -85,9 +85,10 @@ inline bool CopiaComoRgba8(uint32_t formato) {
 // every frame until the screen was white. Not the 32-bit ones: 7e3 (3) shares its EDRAM tiles with 2_10_10_10 (10) in
 // Halo 3's scene, drawn as one and read as the other, so they must stay one image.
 inline bool DestinoFlotante(uint32_t formato) { return formato == 5 || formato == 7; }
-// Only the 64-bit resolves (16_16_16_16 and its float): Halo 3 resolves an 800x800 target as 8_8_8_8 and as 16_16_FLOAT
-// into the same memory every frame, and two host formats there would replace each other.
-inline bool CopiaFlotante(uint32_t formato) { return formato == 26 || formato == 32; }
+// The 64-bit resolves (16_16_16_16 and its float), and 16_16_FLOAT (31), in the red and green of the same host format.
+// Halo 3 resolves an 800x800 target as 8_8_8_8 and as 16_16_FLOAT into the same memory every frame: ObtenerResuelta
+// keeps both images, and the last one written is the one sampled.
+inline bool CopiaFlotante(uint32_t formato) { return formato == 26 || formato == 32 || formato == 31; }
 
 // One guest vertex binding into the upload buffer, as host words with the fetch constant's byte order.
 // Done by the ring thread or by the copy thread (nfsmw_nativo_subidas_hilo).

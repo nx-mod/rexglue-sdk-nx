@@ -306,10 +306,53 @@ GlslDeko SpirvAGlsl(std::span<const uint32_t> espirv, uint32_t especializacion, 
 
 uint32_t MascaraTraductor(bool vertices) {
   constexpr uint32_t kInvTamano = 1u << 9, kAlfa = (1u << 1) | (7u << 16);  // shader_common.glsl's SPEC_CONSTANT_*
-  return vertices ? kInvTamano : kInvTamano | kAlfa;
+  return vertices ? kInvTamano | kSpecParche : kInvTamano | kAlfa | kSpecSinSignos;
 }
 
-GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especializacion) {
+// The storage buffers a vertex shader reads at an index that is not r0.x untouched, one bit per binding.
+static uint32_t VfCalculados(std::string_view texto, const GlslDeko& r) {
+  size_t at = texto.find("void main()");
+  if (at == std::string_view::npos) {
+    return 0;
+  }
+  // Does this line write r0.x? ("r0.<components> = " with x among them; the declaration "float4 r0 =" is not one.)
+  const auto escribe_indice = [](std::string_view linea) {
+    if (!linea.starts_with("r0.")) return false;
+    const size_t fin = linea.find(" = ");
+    return fin != std::string_view::npos && linea.substr(3, fin - 3).find('x') != std::string_view::npos;
+  };
+  uint32_t calculados = 0;
+  bool escrito = false, actual = false, bucle = false;
+  uint32_t en_bucle = 0;  // read at r0.x inside a loop: computed too if anything writes r0.x later
+  while (at < texto.size()) {
+    size_t fin = texto.find('\n', at);
+    if (fin == std::string_view::npos) fin = texto.size();
+    std::string_view linea = texto.substr(at, fin - at);
+    at = fin + 1;
+    linea.remove_prefix(std::min(linea.find_first_not_of(" \t"), linea.size()));
+    bucle |= linea.starts_with("for (") || linea.starts_with("while (");
+    if (linea.starts_with("vfIndice = ")) {
+      actual = escrito || linea.find("(r0.x)") == std::string_view::npos;
+    } else if (const size_t f = linea.find("halo_vfetch_"); f != std::string_view::npos) {
+      unsigned slot = 0;
+      if (std::sscanf(std::string(linea.substr(f + 12, 8)).c_str(), "%u", &slot) == 1) {
+        for (uint32_t b = 0; b < 16; ++b) {
+          if (((r.buffers >> b) & 0x1) && r.slots_vf[b] == slot) {
+            if (actual) calculados |= 1u << b;
+            if (bucle) en_bucle |= 1u << b;
+          }
+        }
+      }
+    }
+    if (escribe_indice(linea)) {
+      escrito = true;
+      calculados |= en_bucle;
+    }
+  }
+  return calculados;
+}
+
+GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especializacion, uint64_t firmadas) {
   GlslDeko r;
   r.vertices = vertices;
   // Each `layout(` declaration: its qualifiers, then what follows up to the end of the line.
@@ -377,11 +420,54 @@ GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especia
       r.maximo_vf[enlace] = maximo;
     }
   }
+  // The range above is for fetches at the draw's own vertex index (r0.x as it comes in). A shader that computes the index
+  // (Halo 3's particles: 4 vertices share one; meshes read through an index stream) reads anywhere: stride 0, the whole
+  // buffer. Found in the text, so no compiled shader changes.
+  if (vertices && r.buffers) {
+    r.vf_calculados = VfCalculados(texto, r);
+    for (uint32_t b = 0; b < 16; ++b) {
+      if ((r.vf_calculados >> b) & 0x1) r.zancada_vf[b] = 0;
+    }
+  }
   char cabecera[96];
   std::snprintf(cabecera, sizeof(cabecera), "#version 460\n#define G_ESPECIALIZACION 0x%08Xu\n", especializacion);
   r.glsl.reserve(texto.size() + 64);
   r.glsl = cabecera;
   r.glsl += texto;
+  if (!vertices && (especializacion & kSpecSinSignos)) {
+    // Here and not in the prelude: its hash stamps every cached shader (FijarSalCache).
+    constexpr std::string_view kFuncion = "vec4 xeno_signos(vec4 v, int s) {";
+    if (const size_t f = r.glsl.find(kFuncion); f != std::string::npos) {
+      // The slot is a constant in every call: the front end drops the rest of the function for the others.
+      const uint32_t con_signo = uint32_t(firmadas), escaladas = uint32_t(firmadas >> 32);
+      r.glsl.insert(f + kFuncion.size(), con_signo ? " if (((" + std::to_string(con_signo) +
+                                                         "u >> uint(s & 31)) & 1u) == 0u) return v;"
+                                                   : std::string(" return v;"));
+      const size_t fin = escaladas ? r.glsl.find("\n}\n", f) : std::string::npos;
+      if (fin != std::string::npos) {
+        // The scale goes after the signs: a function around the prelude's own.
+        r.glsl.insert(fin + 3, "vec4 xeno_signos(vec4 v, int s) {\n  v = xeno_signos_0(v, s);\n  if (((" +
+                                   std::to_string(escaladas) +
+                                   "u >> uint(s & 31)) & 1u) != 0u) v *= exp2(float(int(NFSMW_COMPARTIDA_UINT(512 + "
+                                   "(s & 31) * 4) << 16) >> 26));\n  return v;\n}\n");
+        r.glsl.replace(f, std::string_view("vec4 xeno_signos").size(), "vec4 xeno_signos_0");
+      }
+    }
+  }
+  if (vertices && (especializacion & kSpecParche)) {
+    constexpr std::string_view kR0 = "r0 = float4(float(XENO_INDICE_VERTICE), 0.0, 0.0, 0.0);", kR1 = "r1 = float4(0.0);";
+    const size_t r0 = r.glsl.find(kR0);
+    const size_t r1 = r0 == std::string::npos ? r0 : r.glsl.find(kR1, r0);
+    if (r1 == std::string::npos) {
+      r.error = "vertex shader de parches sin r0 y r1";
+      r.glsl.clear();
+      return r;
+    }
+    r.glsl.replace(r1, kR1.size(), "r1 = float4(float((gl_VertexID >> 16) + int(NFSMW_COMPARTIDA_UINT(488))), 0.0, 0.0, 0.0);");
+    r.glsl.replace(r0, kR0.size(),
+                   "r0 = float4(float(240 - ((gl_VertexID >> 8) & 255) - (gl_VertexID & 255)), float(gl_VertexID & 255), "
+                   "float((gl_VertexID >> 8) & 255), 0.0) / 240.0;");
+  }
   BuscarComponentesDinamicos(r.glsl, r.avisos);
   return r;
 }

@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <deko3d.h>
 
 #include <cstdint>
@@ -91,6 +92,11 @@ class Dispositivo {
   // The caller holds the lock (the methods above check it themselves).
   void ComprobarCola(const char* antes_de) const;
 
+  // The presenter's GPU timestamps, for the report of the GPU's idle time (RenderDk::LeerMarcasGpu): a ring of
+  // kMarcasPresentacion pairs of 16-byte reports, the start and the end of each copy to the screen. nullptr: none.
+  static constexpr uint32_t kMarcasPresentacion = 16;
+  std::atomic<const uint8_t*> marcas_presentacion{nullptr};
+
  private:
   DkDevice dispositivo_ = nullptr;
   DkQueue cola_ = nullptr;
@@ -151,6 +157,7 @@ class Nucleo {
   void Destruir();
 
   DkDevice dispositivo() const { return disp_ ? disp_->dispositivo() : nullptr; }
+  const Dispositivo* equipo() const { return disp_; }
   Dispositivo& disp() const { return *disp_; }
   DkCmdBuf comandos() const { return comandos_; }
   // The slot's pre-list: what is recorded here runs before everything in comandos() of the same submission, and

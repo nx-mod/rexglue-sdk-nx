@@ -20,6 +20,7 @@
 #include <xxhash.h>
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <cstring>
 
@@ -265,6 +266,67 @@ DkImageFormat FormatoSrgb(DkImageFormat formato) {
   }
 }
 
+// A gamma texture's colours, changed as they are loaded so that the sRGB view gives the Xenos's own values: its
+// piecewise-linear curve is brighter than sRGB in the dark (a stored 0.1 is 0.025, not 0.010). In the block formats
+// only the two endpoints change (what they mix stays within 2 of 255 of the exact curve). Images the GPU drew are not
+// touched: they were written through the same sRGB view.
+struct TablasGamma {
+  std::array<uint8_t, 32> c5;
+  std::array<uint8_t, 64> c6;
+  std::array<uint8_t, 256> c8;
+  TablasGamma() {
+    Llenar(c5);
+    Llenar(c6);
+    Llenar(c8);
+  }
+  template <size_t N>
+  static void Llenar(std::array<uint8_t, N>& tabla) {
+    for (size_t i = 0; i < N; ++i) {
+      const float lineal = xenos::PWLGammaToLinear(float(i) / float(N - 1));
+      const float srgb = lineal <= 0.0031308f ? 12.92f * lineal : 1.055f * std::pow(lineal, 1.0f / 2.4f) - 0.055f;
+      tabla[i] = uint8_t(std::clamp(srgb, 0.0f, 1.0f) * float(N - 1) + 0.5f);
+    }
+  }
+  uint16_t Extremo(uint16_t c) const {
+    return uint16_t(c5[c >> 11] << 11 | c6[(c >> 5) & 0x3F] << 5 | c5[c & 0x1F]);
+  }
+};
+
+void GammaDelXenos(uint8_t* datos, size_t bytes, DkImageFormat formato) {
+  static const TablasGamma tablas;
+  if (formato == DkImageFormat_RGBA8_Unorm) {
+    for (size_t i = 0; i + 4 <= bytes; i += 4) {
+      datos[i] = tablas.c8[datos[i]];
+      datos[i + 1] = tablas.c8[datos[i + 1]];
+      datos[i + 2] = tablas.c8[datos[i + 2]];
+    }
+    return;
+  }
+  const bool bc1 = formato == DkImageFormat_RGBA_BC1;
+  if (!bc1 && formato != DkImageFormat_RGBA_BC2 && formato != DkImageFormat_RGBA_BC3) {
+    return;
+  }
+  const size_t bloque = bc1 ? 8 : 16;
+  for (size_t i = bloque - 8; i + 8 <= bytes; i += bloque) {
+    uint16_t c[2];
+    std::memcpy(c, datos + i, 4);
+    uint16_t n[2] = {tablas.Extremo(c[0]), tablas.Extremo(c[1])};
+    if (bc1 && (c[0] > c[1]) != (n[0] > n[1])) {
+      // In BC1 the endpoints' order says whether the block has 4 colours, or 3 and holes: it stays as it was.
+      uint32_t indices;
+      std::memcpy(&indices, datos + i + 4, 4);
+      if (n[0] == n[1]) {
+        indices = 0;  // was 4 colours, all alike now
+      } else {
+        std::swap(n[0], n[1]);
+        indices ^= c[0] > c[1] ? 0x55555555u : ~(indices >> 1) & 0x55555555u;
+      }
+      std::memcpy(datos + i + 4, &indices, 4);
+    }
+    std::memcpy(datos + i, n, 4);
+  }
+}
+
 uint32_t RenderDk::VistaDe(const ImagenDk& imagen, uint32_t swizzle_guest, uint16_t swizzle_host, bool gamma) {
   const DkImageFormat srgb = gamma && !imagen.profundidad ? FormatoSrgb(imagen.formato) : DkImageFormat_None;
   const uint64_t clave = (imagen.serie << 24) ^ (uint64_t(swizzle_guest & 0xFFF) << 12) ^ swizzle_host ^
@@ -362,7 +424,12 @@ uint32_t RenderDk::SamplerDe(const uint32_t* f, bool puntual) {
       c.value_f = 1.0f;
     }
   }
-  static const uint32_t aniso = uint32_t(std::max(0, int32_t(rex::x360::GetDekoSettings().anisotropico.Get())));
+  // The fetch constant's own anisotropy (AnisoFilter: 1 to 5 = 1:1 to 16:1), as on the Xbox 360; the setting raises it.
+  static const uint32_t aniso_minimo = uint32_t(std::max(0, int32_t(rex::x360::GetDekoSettings().anisotropico.Get())));
+  static const bool aniso_del_juego = rex::x360::GetDekoSettings().anisotropico_del_juego.Get();
+  const uint32_t campo_aniso = (f[3] >> 25) & 0x7;
+  const uint32_t aniso =
+      std::max(aniso_minimo, aniso_del_juego && campo_aniso >= 2 && campo_aniso <= 5 ? 1u << (campo_aniso - 1) : 0u);
   if (aniso > 1 && s.minFilter == DkFilter_Linear && s.mipFilter == DkMipFilter_Linear &&
       s.lodClampMax > s.lodClampMin) {
     s.maxAnisotropy = float(std::min(aniso, 16u));
@@ -494,6 +561,15 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
       // Resolved textures report their size like any other (without it the shadow PCF taps collapse).
       ancho_out = resuelta->ancho;
       alto_out = resuelta->alto;
+      const uint32_t exponente = (f[3] >> 13) & 0x3F;  // exp_adjust, signed: not applied yet
+      const uint64_t firma = uint64_t(base >> 12) | uint64_t(f[1] & 0x3F) << 20 | uint64_t(signos) << 26 |
+                             uint64_t(exponente) << 34 | uint64_t(swizzle) << 40;
+      if (firmas_lectura_.size() < 300 && firmas_lectura_.insert(firma).second) {
+        REXLOG_CAT_INFO(rex::log::deko, "[deko3d] clase de lectura: {:08X} {}x{} formato {} signos {:02X} exponente {} swizzle {:03X}{}, "
+                    "fotograma {}",
+                    base, ancho_out, alto_out, f[1] & 0x3F, signos, int32_t(exponente << 26) >> 26, swizzle,
+                    (base & 0x1FFFFFFF) == ultimo_frontal_ ? " FRONTAL" : "", fotograma_);
+      }
       if (resuelta->profundidad) {
         // A depth copy (k_24_8): depth in R, which the fetch swizzle distributes; read unfiltered.
         puntual = true;
@@ -724,10 +800,16 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
     const uint64_t extension = (capas - 1) * zancada_cara + extension_capa;
     textura.rango_inicio = uint32_t(dir_base);
     textura.rango_fin = uint32_t(std::min<uint64_t>(dir_base + extension, kMemoriaFisica));
+    for (uint32_t pagina = textura.rango_inicio >> 16; pagina <= (textura.rango_fin - 1) >> 16 && pagina < 8192; ++pagina) {
+      paginas_textura_[pagina >> 6] |= uint64_t(1) << (pagina & 63);
+    }
     if (dir_base + extension <= kMemoriaFisica) {
       // At the maximum interval, from 32 to 39 depending on the texture, so they do not coincide.
+      // A video's planes (Bink: k_8 without mips, one texture each for Y, Cr, Cb and alpha) every frame: after a still
+      // image each found the next change up to 39 frames apart from the others, and Halo 3's splash faded in green and blue.
+      const bool plano_de_video = formato == 2 && !extension_mips && !cubo && ancho >= 128 && alto >= 64;
       auto sin_cambios = [&] {
-        textura.intervalo = std::min<uint32_t>(textura.intervalo * 2, 32);
+        textura.intervalo = plano_de_video ? 1 : std::min<uint32_t>(textura.intervalo * 2, 32);
         textura.siguiente = fotograma_ + textura.intervalo + (textura.intervalo == 32 ? (clave >> 7) & 7 : 0);
         return listo();
       };
@@ -902,6 +984,9 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   const uint32_t orden = (f[1] >> 6) & 0x3;
   if (orden && (tf.unidad_orden == 2 || tf.unidad_orden == 4)) {
     CambiarOrdenBytes(temporal_.data(), temporal_.size(), tf.unidad_orden, orden);
+  }
+  if (gamma && !tf.ctx1 && !tf.dxt3a && !tf.rgba4) {
+    GammaDelXenos(temporal_.data(), temporal_.size(), tf.formato);
   }
   // k_CTX1: the untiled blocks become RG8 texels, and from here on the levels are plain 2-byte texels.
   FormatoDk th = tf;

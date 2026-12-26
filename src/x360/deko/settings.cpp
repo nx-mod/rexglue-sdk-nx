@@ -60,6 +60,13 @@ void AddOldSettingNames(ISettingsRegistry& registry) {
   registry.AddAlias("deko_diagnostico_magenta", "gpu.deko.diagnostico_magenta");
   registry.AddAlias("deko_compilar_solo_en_fondo", "gpu.deko.compilar_solo_en_fondo");
   registry.AddAlias("nfsmw_dk_compilar_en_fondo", "gpu.deko.compilar_en_fondo");
+  registry.AddAlias("deko_export_esperar", "gpu.deko.export_esperar");
+  registry.AddAlias("deko_frontal_10_bits", "gpu.deko.frontal_10_bits");
+  registry.AddAlias("deko_export_cpu", "gpu.deko.export_cpu");
+  registry.AddAlias("deko_parches", "gpu.deko.parches");
+  registry.AddAlias("deko_exponente_texturas", "gpu.deko.exponente_texturas");
+  registry.AddAlias("deko_sin_codigo_de_signos", "gpu.deko.sin_codigo_de_signos");
+  registry.AddAlias("deko_anisotropico_del_juego", "gpu.deko.anisotropico_del_juego");
   registry.AddAlias("nfsmw_nativo_mipmaps", "gpu.deko.mipmaps");
   registry.AddAlias("nfsmw_nativo_anisotropico", "gpu.deko.anisotropico");
   registry.AddAlias("nfsmw_nativo_texturas_mb_max", "gpu.deko.texturas_mb_max");

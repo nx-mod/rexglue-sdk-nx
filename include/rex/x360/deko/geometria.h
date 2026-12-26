@@ -75,7 +75,7 @@ class AlmacenGeometria {
     uint64_t desalojos = 0;         // blocks evicted to make room
     uint64_t colisiones = 0;        // two ranges on one key (the old one is dropped)
     uint64_t muestreos = 0;         // checks by sample (one phase of the lines)
-    uint64_t desacuerdos = 0;       // a sample that missed a change the whole hash saw (switches sampling off)
+    uint64_t desacuerdos = 0;       // a sample that missed a change the whole hash saw
   };
 
   AlmacenGeometria() = default;
@@ -131,6 +131,8 @@ class AlmacenGeometria {
     uint32_t offset = 0, tam = 0;  // its block (tam 0: none)
     uint32_t vmin = 0, vmax = 0;
     uint32_t cambios = 0;          // content changes in a row
+    uint32_t estables = 0;         // whole checks in a row that found it unchanged
+    bool sin_muestra = false;      // a sample of it missed a change: always the whole hash
     bool fases_validas = false;    // fases[] describe the stored content (ranges of more than kFases lines)
     uint64_t fases[8] = {};        // the hash of each phase of its 64-byte lines (Huellas)
   };
@@ -138,7 +140,12 @@ class AlmacenGeometria {
  private:
   static constexpr uint64_t kFotogramasVolatil = 64;
   static constexpr uint32_t kFases = 8;
-  static constexpr uint64_t kMuestrasGuardia = 20000;
+  // A range is checked by sample once it has been the same kEstables checks in a row. The first kMuestrasGuardia
+  // samples and one in kAuditoria after them are also hashed whole; more than kMaxDesacuerdos and none is sampled.
+  static constexpr uint32_t kEstables = 32;
+  static constexpr uint64_t kMuestrasGuardia = 2000;
+  static constexpr uint64_t kAuditoria = 32;
+  static constexpr uint64_t kMaxDesacuerdos = 64;
 
   // The whole hash of a range and, when it has more than kFases lines, the hash of each phase into fases[].
   static uint64_t Huellas(const uint8_t* datos, uint32_t bytes, uint64_t* fases);

@@ -129,6 +129,7 @@ class PresentadorDeko3d final : public Presenter {
       : Presenter(std::move(perdida), driver), proveedor_(proveedor) {}
 
   ~PresentadorDeko3d() override {
+    proveedor_.dispositivo().marcas_presentacion = nullptr;
     {
       std::lock_guard<std::mutex> cerrojo(captura_candado_);
       captura_.Destruir();
@@ -296,6 +297,9 @@ class PresentadorDeko3d final : public Presenter {
     const uint32_t ancho = cadena_.ancho(), alto = cadena_.alto();
     nucleo_.EmpezarTrabajo(++trabajo_);
     DkCmdBuf c = nucleo_.comandos();
+    const DkGpuAddr marca =
+        nucleo_.ConsultasGpu() + (trabajo_ % Dispositivo::kMarcasPresentacion) * 32;
+    dkCmdBufReportCounter(c, DkCounter_Timestamp, marca);
     nucleo_.BindDescriptores();
     nucleo_.InvalidarCodigoSiHaceFalta();
     DkImageView vista;
@@ -352,7 +356,9 @@ class PresentadorDeko3d final : public Presenter {
         }
       }
     }
+    dkCmdBufReportCounter(c, DkCounter_Timestamp, marca + 16);
     nucleo_.TerminarTrabajo();
+    proveedor_.dispositivo().marcas_presentacion = nucleo_.ConsultasCpu();
 
     if (execute_ui_drawers) {
       ContextoUIDeko3d contexto(*this, ancho, alto, cadena_.Imagen(imagen));
