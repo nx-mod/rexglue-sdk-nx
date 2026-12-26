@@ -236,6 +236,7 @@ class RenderDk final : public DestinosNativos {
   // The EDRAM aliasing between an 8_8_8_8 image and a 7e3 one at the same base: the same 32-bit words read in the other
   // layout (bytes vs 10:10:10 7e3 fields and 2 alpha bits), not channel by channel.
   static constexpr int32_t kCopia7e3A8888 = 3, kCopia8888A7e3 = 4;
+  static void ConvertirColor(const float (&de)[4], int32_t modo, float (&a)[4]);
   // The Xenos has one EDRAM, and a game draws targets of different bases and pitches over the same tiles (Halo 3:
   // 1200-wide frames, 400-, 640- and 1160-wide passes, 1200x1200 clears that wrap past the end). Each base has its
   // own image here, so the last writer of every tile is kept (dueno_baldosa_): MarcarBaldosas when a target is drawn
@@ -510,6 +511,7 @@ class RenderDk final : public DestinosNativos {
   uint64_t informe_ms_desempaquetados_por_[8]{}, informe_ms_empaquetados_por_[8]{};
   uint64_t borrados_rapidos_ajenos_ = 0, informe_borrados_rapidos_ajenos_ = 0;
   uint64_t borrados_rapidos_aplazados_ = 0, informe_borrados_rapidos_aplazados_ = 0;
+  uint64_t borrados_llevados_ = 0, informe_borrados_llevados_ = 0;
   uint64_t informe_contenidos_llevados_ = 0, informe_baldosas_traidas_ = 0;
   DkShader fs_copia_color_ms_{};  // kFsCopiaColor from a 4x companion
   bool fs_copia_color_ms_valido_ = false;

@@ -917,12 +917,22 @@ bool RenderDk::BorradoRapidoD3D(const uint32_t* r, uint32_t cuenta) {
         cubre_y = std::max(cubre_y, uint32_t(std::max(0.0f, std::floor(std::max({ys[0], ys[1], ys[2]}) + 0.5f))) * por_y);
       }
     }
-    // A clear of the whole image: pending, as a resolve's clear (HacerBorradoPendiente), done when the image is next
-    // bound (on its 4x companion if the pass is 4x) and only over the rows in use, the rest as draws or reads reach
-    // them (CompletarBanda). Halo 3's menu clears its whole 4x surface for each 160-row tile.
-    if (cubre_x + 80 >= imagen.ancho && cubre_y >= imagen.alto) {
+    // A clear of all the rows in use: pending, as a resolve's clear (HacerBorradoPendiente), done when the image is next
+    // bound (on its 4x companion if the pass is 4x) and only over those rows, the rest as draws or reads reach them
+    // (CompletarBanda). Halo 3's menu clears its whole 4x surface for each 160-row tile. The image's own height says
+    // nothing here: it comes from the pitch (ImagenColor), and the EDRAM behind it holds fewer rows.
+    cubre_y = std::min(cubre_y, imagen.alto);
+    static uint32_t anotados = 0;
+    if (por_x == 2 && anotados < 12) {
+      ++anotados;
+      REXLOG_CAT_INFO(rex::log::deko, "[deko3d] borrado rapido 4x: base {:03X}, cubre {}x{} muestras de {}x{}, filas en uso {}",
+                      base, cubre_x, cubre_y, imagen.ancho, imagen.alto, imagen.alto_usado);
+    }
+    if (cubre_x + 80 >= imagen.ancho && cubre_y && cubre_y >= imagen.alto_usado) {
+      imagen.alto_usado = cubre_y;
       std::memcpy(imagen.borrado_color, color, sizeof(color));
       imagen.borrado_pendiente = true;
+      imagen.contenido_invalido = false;
       g_.pase_valido = false;  // the next draw binds its targets again, which does the clear
       ++borrados_rapidos_aplazados_;
       continue;
@@ -1027,6 +1037,7 @@ void RenderDk::TraerBaldosas(ImagenDk& imagen, uint32_t filas) {
         modo = kCopia8888A7e3;
       }
       HacerBorradoPendiente(*origen);
+      HacerBorradoPendiente(imagen);  // older than these tiles: done after them it would wipe them
       if (Copiar3D(*origen, xo, yo, w, h, imagen, xd, yd, modo, 1.0f)) {
         imagen.alto_usado = std::max(imagen.alto_usado, yd + h);
         ++baldosas_traidas_;
@@ -1403,6 +1414,48 @@ ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch
   return imagen;
 }
 
+// One colour through kFsCopia's modes, for a content that is all one clear (LlevarContenido).
+void RenderDk::ConvertirColor(const float (&de)[4], int32_t modo, float (&a)[4]) {
+  const auto a7e3 = [](float f) {
+    const uint32_t u = std::bit_cast<uint32_t>(std::clamp(f, 0.0f, 31.875f));
+    const uint32_t b = u < 0x3E800000u ? ((u & 0x7FFFFFu) | 0x800000u) >> std::min(125u - std::min(u >> 23, 125u), 24u)
+                                       : u - (124u << 23);
+    return ((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16) & 0x3FFu;
+  };
+  const auto de7e3 = [](uint32_t f) {
+    f &= 0x3FFu;
+    if (!f) {
+      return 0.0f;
+    }
+    uint32_t m = f & 0x7Fu;
+    int32_t e = int32_t(f >> 7);
+    if (!e) {
+      const int32_t l = 8 - int32_t(std::bit_width(m));
+      e = 1 - l;
+      m = (m << l) & 0x7Fu;
+    }
+    return std::bit_cast<float>((uint32_t(e + 124) << 23) | (m << 16));
+  };
+  const auto entero = [](float f, float escala) { return uint32_t(std::nearbyint(std::clamp(f, 0.0f, 1.0f) * escala)); };
+  if (modo == kCopia7e3A8888) {
+    const uint32_t w = a7e3(de[0]) | (a7e3(de[1]) << 10) | (a7e3(de[2]) << 20) | (entero(de[3], 3.0f) << 30);
+    for (uint32_t i = 0; i < 4; ++i) {
+      a[i] = float((w >> (i * 8)) & 0xFF) / 255.0f;
+    }
+  } else if (modo == kCopia8888A7e3) {
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+      w |= entero(de[i], 255.0f) << (i * 8);
+    }
+    for (uint32_t i = 0; i < 3; ++i) {
+      a[i] = de7e3(w >> (i * 10));
+    }
+    a[3] = float(w >> 30) / 3.0f;
+  } else {
+    std::copy(std::begin(de), std::end(de), std::begin(a));
+  }
+}
+
 // A 32-bit base switching between its 8-bit and float images: the content goes across as the EDRAM's bits would read
 // in the new format (the H3Recomp PC port's CarryOver, as facts): a 7e3 drawing read as an 8-bit format is its 7e3
 // bits; 7e3 bits read as 7e3 are their value again; anything else is the value. The rows the game has used.
@@ -1419,8 +1472,19 @@ void RenderDk::LlevarContenido(ImagenDk& origen, ImagenDk& destino, uint32_t for
   } else if (!origen_flotante && destino_flotante && destino_7e3) {
     modo = kCopia8888A7e3;
   }
-  HacerBorradoPendiente(origen);
   const uint32_t alto = std::min(origen.alto, std::max(origen.alto_usado, destino.alto_usado) ? std::max(origen.alto_usado, destino.alto_usado) : origen.alto);
+  if (origen.borrado_pendiente && origen.ancho == destino.ancho && origen.alto == destino.alto) {
+    // One colour everywhere: the other image gets the same clear, in its own format, instead of a copy. In a 4x pass
+    // the copy was an unpack, a copy and a pack of the whole surface (Halo 3's menu, twice per tile).
+    ConvertirColor(origen.borrado_color, modo, destino.borrado_color);
+    destino.borrado_pendiente = true;
+    destino.contenido_invalido = false;
+    destino.formato_dibujo = modo == kCopia8888A7e3 ? uint8_t(formato_destino) : origen.formato_dibujo;
+    destino.alto_usado = std::max(destino.alto_usado, alto);
+    ++borrados_llevados_;
+    return;
+  }
+  HacerBorradoPendiente(origen);
   const uint32_t ancho = std::min(origen.ancho, destino.ancho);
   if (Copiar3D(origen, 0, 0, ancho, alto, destino, 0, 0, modo, 1.0f)) {
     destino.formato_dibujo = modo == kCopia8888A7e3 ? uint8_t(formato_destino) : origen.formato_dibujo;
@@ -3701,15 +3765,18 @@ void RenderDk::InformePeriodico() {
       informe_ms_empaquetados_por_[i] = ms_empaquetados_por_[i];
     }
     X360_INFORME("[deko3d] 4x por fotograma (desempaquetados/empaquetados) por causa{}; borrados rapidos de otra "
-                 "familia saltados {:.1f}, aplazados {:.1f}; contenidos llevados {:.1f}, baldosas traidas {:.1f}",
+                 "familia saltados {:.1f}, aplazados {:.1f}; contenidos llevados {:.1f} y como borrado {:.1f}, baldosas "
+                 "traidas {:.1f}",
                  por.empty() ? std::string(": ninguno") : por,
                  double(borrados_rapidos_ajenos_ - informe_borrados_rapidos_ajenos_) / fotogramas,
                  double(borrados_rapidos_aplazados_ - informe_borrados_rapidos_aplazados_) / fotogramas,
                  double(contenidos_llevados_ - informe_contenidos_llevados_) / fotogramas,
+                 double(borrados_llevados_ - informe_borrados_llevados_) / fotogramas,
                  double(baldosas_traidas_ - informe_baldosas_traidas_) / fotogramas);
     informe_borrados_rapidos_ajenos_ = borrados_rapidos_ajenos_;
     informe_borrados_rapidos_aplazados_ = borrados_rapidos_aplazados_;
     informe_contenidos_llevados_ = contenidos_llevados_;
+    informe_borrados_llevados_ = borrados_llevados_;
     informe_baldosas_traidas_ = baldosas_traidas_;
   }
   X360_INFORME("[deko3d] exportacion a memoria por fotograma: {:.1f} dibujos, {:.0f} dwords escritos, {:.0f} fuera de "
