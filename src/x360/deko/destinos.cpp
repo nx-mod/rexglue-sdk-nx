@@ -22,6 +22,10 @@
 #include <rex/ui/deko3d/compilador.h>
 #include <rex/ui/deko3d/presentador.h>
 #include <rex/x360/deko/render.h>
+#include <bit>
+#include <span>
+#include <rex/x360/deko/export_cpu.h>
+#include <rex/x360/deko/export_crudo.h>
 #include <rex/x360/xenos.h>
 
 // Settings of the renderer that the game hooks also read (nfsmw_nativo_ganchos.cpp). The Vulkan build defines them
@@ -78,6 +82,10 @@ REXCVAR_DEFINE_INT32(nfsmw_nativo_leer_resueltas_texels, 4096, "NFSMW",
                      "Renderizador nativo: las texturas resueltas de hasta estos texels se copian "
                      "tambien a la memoria del invitado, que el juego lee para su exposicion (0 = "
                      "ninguna; 4096 = 64x64, las que usa la exposicion; 57600 = 320x180)");
+REXCVAR_DEFINE_BOOL(deko_export_esperar, false, "deko3d",
+                    "Diagnostic: a draw that reads what an earlier frame's memory export writes waits for the GPU to "
+                    "finish that frame, instead of reading the state before it. Slow")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(nfsmw_nativo_saltar_borrados_repetidos, true, "NFSMW",
                     "Renderizador nativo (20/09 noche): saltarse un borrado cuando el destino ya esta borrado "
                     "con ese mismo valor y no se ha dibujado nada desde entonces. No cambia ni un pixel; "
@@ -1793,6 +1801,9 @@ bool RenderDk::Rectangulo(const RegistrosCopia& reg, uint32_t pitch, int32_t& x0
   const int32_t pitch_alineado = int32_t(pitch & ~uint32_t(7));
   x0 = std::min(x0, pitch_alineado);
   x1 = std::min(x1, pitch_alineado);
+  if (reg.franja_total && y0 == 0 && y1 == int32_t(reg.franja)) {
+    y1 = int32_t(reg.franja_total);
+  }
   if (x0 >= x1 || y0 >= y1) {
     return Rechazar(6, "rectangulo de copia vacio");
   }
@@ -3370,15 +3381,12 @@ uint32_t BytesElementoExport(uint32_t formato) {
 }
 }  // namespace
 
-void RenderDk::ReservarExportacion(const uint32_t* r, uint32_t vertices, uint32_t& dword, uint32_t& capacidad) {
-  dword = capacidad = 0;
-  if (!export_bloque_ || !vertices) {
-    return;
-  }
-  // The streams: the float constants holding a stream constant's signature (Xenia's xe_gpu_memexport_stream_t; dword
-  // 0: base in dwords and 01 on top, 1: 0x4B000000, 2: format etc. under 0x4B0, 3: element count under 0x96).
-  RegionExport region;
-  for (uint32_t c = 0; c < 256 && region.n_flujos < kFlujosExport; ++c) {
+uint32_t RenderDk::FlujosDeExport(const uint32_t* r,
+                                  std::array<std::pair<uint32_t, uint32_t>, kFlujosExport>& flujos) const {
+  // The float constants holding a stream constant's signature (Xenia's xe_gpu_memexport_stream_t; dword 0: base in
+  // dwords and 01 on top, 1: 0x4B000000, 2: format etc. under 0x4B0, 3: element count under 0x96).
+  uint32_t n = 0;
+  for (uint32_t c = 0; c < 256 && n < kFlujosExport; ++c) {
     const uint32_t* k = r + kRegConstantesVs + c * 4;
     if ((k[0] >> 30) != 1 || k[1] != 0x4B000000u || (k[2] >> 20) != 0x4B0 || (k[3] >> 23) != 0x96) {
       continue;
@@ -3386,25 +3394,152 @@ void RenderDk::ReservarExportacion(const uint32_t* r, uint32_t vertices, uint32_
     const uint32_t base = (k[0] & 0x3FFFFFFFu) << 2;
     const uint64_t bytes = uint64_t(k[3] & 0x7FFFFFu) * BytesElementoExport((k[2] >> 8) & 0x3F);
     if (bytes && bytes <= (16u << 20) && base + bytes <= kMemoriaFisica) {
-      region.flujos[region.n_flujos++] = {base, uint32_t(bytes)};
+      flujos[n++] = {base, uint32_t(bytes)};
     }
   }
+  return n;
+}
+
+bool RenderDk::ExportarEnCpu(const PeticionDibujo& p, uint32_t primero, uint32_t cuenta, bool& pinta) {
+  const uint64_t inicio_ns = deko::AhoraNs();
+  const auto& mc = p.vs_microcodigo;
+  const uint64_t clave = XXH3_64bits(mc.data(), mc.size_bytes());
+  auto it = programas_export_.find(clave);
+  if (it == programas_export_.end()) {
+    const char* motivo = "";
+    it = programas_export_.emplace(clave, CompilarExport(mc, motivo)).first;
+    REXLOG_INFO("[deko3d] exportacion en la CPU: VS {:016X}, {} palabras: {}", InfoDe(*p.vs).huella, mc.size(),
+                it->second ? "si" : motivo);
+  }
+  if (!it->second) {
+    ++export_cpu_no_;
+    return false;
+  }
+  const ProgramaExport& programa = *it->second;
+  const uint32_t* r = p.registros;
+  const uint8_t* memoria = memoria_->TranslatePhysical(0);
+  // A slot with no texture (Halo 3 leaves the particle update's empty when no particle needs it) or with one not read
+  // here gives zeros, as the GPU's empty texture. The draw is never left to the GPU for it: its exports would arrive
+  // frames late, over the newer ones the other shaders write on the CPU to the same particles.
+  std::array<TexturaCpu, 32> texturas;
+  for (uint32_t quedan = TexturasDe(programa); quedan; quedan &= quedan - 1) {
+    const uint32_t s = uint32_t(std::countr_zero(quedan));
+    const uint32_t* f = r + kRegFetch + s * 6;
+    if ((f[0] & 0x3) != uint32_t(xenos::FetchConstantType::kTexture)) {
+      continue;
+    }
+    const char* motivo = "la dibuja la GPU";  // a resolve's pixels are not in guest memory
+    if (TexturaResuelta(f[1] & 0x1FFFF000, (f[2] & 0x1FFF) + 1, ((f[2] >> 13) & 0x1FFF) + 1) ||
+        !PrepararTexturaCpu(f, memoria, kMemoriaFisica, texturas[s], motivo)) {
+      texturas[s] = {};
+      if (export_cpu_no_++ < 16) {
+        REXLOG_WARN("[deko3d] exportacion en la CPU sin su textura {}: VS {:016X}, {} ({:08X} {:08X} {:08X} {:08X} {:08X} "
+                    "{:08X})",
+                    s, InfoDe(*p.vs).huella, motivo, f[0], f[1], f[2], f[3], f[4], f[5]);
+      }
+    }
+  }
+  std::array<std::pair<uint32_t, uint32_t>, kFlujosExport> flujos;
+  const uint32_t n_flujos = FlujosDeExport(r, flujos);
+  // What the GPU still exports (the draws left to it) comes first.
+  if (std::any_of(export_ranuras_.begin(), export_ranuras_.end(), [](const auto& er) { return !er.regiones.empty(); })) {
+    for (uint32_t s = 0; s < 96; ++s) {
+      const uint32_t d0 = r[kRegFetch + s * 2], d1 = r[kRegFetch + s * 2 + 1];
+      if (((VerticesDe(programa)[s >> 5] >> (s & 31)) & 1) && (d0 & 0x3) == uint32_t(xenos::FetchConstantType::kVertex)) {
+        SincronizarExportaciones(d0 & 0x1FFFFFFC, (d0 & 0x1FFFFFFC) + ((d1 >> 2) & 0xFFFFFF) * 4, InfoDe(*p.vs).huella);
+      }
+    }
+  }
+  EntornoExport e;
+  e.registros = r;
+  e.memoria = memoria_->TranslatePhysical(0);
+  e.bytes_memoria = kMemoriaFisica;
+  e.textura = [&](uint32_t s, float u, float v, float* rgba) { MuestrearTexturaCpu(texturas[s], u, v, rgba); };
+  EjecutarExport(programa, e, primero, cuenta, std::span(flujos.data(), n_flujos));
+  pinta = e.pinta;
+  export_escritos_ += e.dwords;
+  export_fuera_ += e.fuera;
+  ++export_dibujos_;
+  ++export_cpu_dibujos_;
+  export_cpu_puntos_ += cuenta;
+  if (e.escrito_hasta > e.escrito_desde) {
+    const auto anotar = [&](std::vector<std::pair<uint32_t, uint32_t>>& lista) {
+      for (auto& [desde, hasta] : lista) {
+        if (e.escrito_desde <= hasta && desde <= e.escrito_hasta) {
+          desde = std::min(desde, e.escrito_desde);
+          hasta = std::max(hasta, e.escrito_hasta);
+          return;
+        }
+      }
+      lista.push_back({e.escrito_desde, e.escrito_hasta});
+    };
+    if (exportadas_vertices_.size() >= 64) {  // ranges no draw reads as vertices
+      OlvidarExportadas(0, UINT32_MAX);
+    }
+    anotar(exportadas_vertices_);
+    anotar(exportadas_texturas_);
+  }
+  export_cpu_ns_ += deko::AhoraNs() - inicio_ns;
+  return true;
+}
+
+void RenderDk::OlvidarExportadas(uint32_t inicio, uint32_t fin) {
+  for (const auto& [desde, hasta] : exportadas_vertices_) {
+    if (desde < fin && inicio < hasta) {
+      dedupe_.Olvidar();
+      geometria_.Olvidar();
+      exportadas_vertices_.clear();
+      ++export_cpu_olvidos_;
+      return;
+    }
+  }
+}
+
+void RenderDk::AvisarTexturasExportadas() {
+  bool nuevas = false;
+  for (const auto& [desde, hasta] : exportadas_texturas_) {
+    bool cerca = false;
+    for (uint32_t pagina = desde >> 16; pagina <= (hasta - 1) >> 16 && !cerca; ++pagina) {
+      cerca = (paginas_textura_[pagina >> 6] >> (pagina & 63)) & 1;
+    }
+    if (cerca) {
+      std::erase_if(exportados_, [&](const RangoExportado& e) { return e.fotograma + 64 < fotograma_; });
+      exportados_.push_back({desde, hasta, fotograma_, export_serie_ + 1});
+      nuevas = true;
+    }
+  }
+  exportadas_texturas_.clear();
+  if (nuevas) {
+    TexturasBajoExportaciones();
+  }
+}
+
+void RenderDk::ReservarExportacion(const uint32_t* r, uint32_t vertices, bool cruda, uint32_t& dword,
+                                   uint32_t& capacidad) {
+  dword = capacidad = 0;
+  if (!export_bloque_ || !vertices) {
+    return;
+  }
+  RegionExport region;
+  region.cruda = cruda;
+  region.n_flujos = FlujosDeExport(r, region.flujos);
   if (!region.n_flujos) {
     return;  // nowhere it could write
   }
   ExportRanura& er = export_ranuras_[trabajo_ % kRanuras];
   // Each vertex may store up to 5 elements of up to 4 dwords per alloc; 2 dwords a record, 2 of header.
   const uint32_t libres = er.usados + 2 < kDwordsExportRanura ? (kDwordsExportRanura - er.usados - 2) / 2 : 0;
-  region.capacidad = std::min<uint32_t>(libres, std::min<uint64_t>(uint64_t(vertices) * 40, 1u << 18));
+  region.capacidad = std::min<uint32_t>(libres, std::min<uint64_t>(uint64_t(vertices) * (cruda ? 100 : 40), 1u << 18));
   if (!region.capacidad) {
     ++export_llenos_;
     return;
   }
   region.dword = er.usados;
-  static constexpr uint32_t kCero[2] = {0, 0};
-  dkCmdBufPushData(nucleo_.comandos(),
-                   export_gpu_ + (uint64_t(trabajo_ % kRanuras) * kDwordsExportRanura + region.dword) * 4, kCero,
-                   sizeof(kCero));
+  // Its counter, from the CPU: this slot's work has not been submitted. A push in the command list between two of these
+  // draws is one more thing the GPU orders them by, and Halo 3 sends up to 200 a frame of a few points each.
+  const uint32_t cabecera = (uint32_t(trabajo_ % kRanuras) * kDwordsExportRanura + region.dword);
+  export_cpu_[cabecera] = export_cpu_[cabecera + 1] = 0;
+  dkMemBlockFlushCpuCache(export_bloque_, cabecera * 4, 2 * sizeof(uint32_t));
   er.usados += 2 + region.capacidad * 2;
   dword = region.dword;
   capacidad = region.capacidad;
@@ -3419,7 +3554,33 @@ void RenderDk::ReservarExportacion(const uint32_t* r, uint32_t vertices, uint32_
                             kDwordsExportRanura * 4);
 }
 
-void RenderDk::SincronizarExportaciones(uint32_t inicio, uint32_t fin) {
+void RenderDk::SincronizarExportaciones(uint32_t inicio, uint32_t fin, uint64_t huella) {
+  const auto toca = [&](const ExportRanura& er) {
+    if (fin <= er.minimo || inicio >= er.maximo) return false;
+    for (const RegionExport& region : er.regiones) {
+      for (uint32_t f = 0; f < region.n_flujos; ++f) {
+        if (inicio < region.flujos[f].first + region.flujos[f].second && region.flujos[f].first < fin) return true;
+      }
+    }
+    return false;
+  };
+  const auto nombrar = [&](const char* cual) {
+    if (export_lectores_.size() < 48 &&
+        std::find(export_lectores_.begin(), export_lectores_.end(), huella) == export_lectores_.end()) {
+      export_lectores_.push_back(huella);
+      REXLOG_INFO("[deko3d] lee exportaciones sin terminar ({}): shader {:016X}, {:08X}-{:08X}, fotograma {}", cual,
+                  huella, inicio, fin, fotograma_);
+    }
+  };
+  // What this same frame exports: guest memory only gets it once the GPU has run it, so this read is a frame late.
+  for (const ExportRanura& er : export_ranuras_) {
+    if (!er.regiones.empty() && er.fotograma == fotograma_ && toca(er)) {
+      ++export_mismo_;
+      nombrar("mismo fotograma");
+      break;
+    }
+  }
+  static const bool esperar = REXCVAR_GET(deko_export_esperar);
   for (;;) {
     // The oldest slot of an earlier frame with records over [inicio, fin).
     int32_t elegida = -1;
@@ -3445,7 +3606,12 @@ void RenderDk::SincronizarExportaciones(uint32_t inicio, uint32_t fin) {
     // previous frame, with nothing of this frame queued (35-70 ms a frame of an idle GPU in Halo 3's game; a partial
     // submit before the wait faulted the GPU queue). Not done yet: this frame reads the state before it.
     if (!nucleo_.TrabajoTerminado(export_ranuras_[elegida].trabajo)) {
-      return;
+      if (!esperar) {
+        ++export_viejas_;
+        nombrar("fotograma anterior");
+        return;
+      }
+      nucleo_.EsperarTrabajo(export_ranuras_[elegida].trabajo, trabajo_);
     }
     AplicarExportaciones(uint32_t(elegida), true);
     ++export_esperas_;
@@ -3468,20 +3634,31 @@ void RenderDk::AplicarExportaciones(uint32_t ranura, bool en_medio) {
     const uint32_t n = std::min(d[0], region.capacidad);
     export_registros_ += d[0];
     uint32_t desde = UINT32_MAX, hasta = 0;  // what its records really wrote
-    for (uint32_t i = 0; i < n; ++i) {
-      const uint32_t direccion = d[2 + i * 2], valor = d[3 + i * 2];
+    const auto escribir = [&](uint32_t direccion, uint32_t valor) {
       bool dentro = false;
       for (uint32_t f = 0; f < region.n_flujos && !dentro; ++f) {
         dentro = direccion >= region.flujos[f].first && direccion + 4 <= region.flujos[f].first + region.flujos[f].second;
       }
       if (!dentro) {
         ++export_fuera_;
-        continue;
+        return;
       }
       std::memcpy(memoria_->TranslatePhysical(direccion), &valor, 4);  // already in guest byte order
       ++export_escritos_;
       desde = std::min(desde, direccion);
       hasta = std::max(hasta, direccion + 4);
+    };
+    if (region.cruda) {
+      for (uint32_t i = 0; i < n / 4; ++i) {
+        const ElementoExport e = EmpaquetarExport(d + 2 + i * 8);
+        for (uint32_t k = 0; k < e.dwords; ++k) {
+          escribir(e.direccion + k * 4, e.valor[k]);
+        }
+      }
+    } else {
+      for (uint32_t i = 0; i < n; ++i) {
+        escribir(d[2 + i * 2], d[3 + i * 2]);
+      }
     }
     if (hasta > desde) {
       escrito = true;
@@ -3493,29 +3670,34 @@ void RenderDk::AplicarExportaciones(uint32_t ranura, bool en_medio) {
   er.minimo = UINT32_MAX;
   er.maximo = 0;
   if (en_medio && escrito) {
+    dedupe_.Olvidar();
     geometria_.Olvidar();  // guest memory changed under the ranges it trusts this epoch (new works and frames start a
                            // new epoch anyway)
   }
   if (escrito) {
-    ++export_serie_;
-    // The draws' per-fetch texture cache asks again only when an exported range lies under a texture (PrepararTextura
-    // rechecks those): bumped every frame, each draw looked its textures up again (1 -> 5.8 us a draw in Halo 3).
-    bool bajo_textura = false;
-    for (auto it = texturas_.begin(); it != texturas_.end() && !bajo_textura; ++it) {
-      const TexturaDk& t = it->second;
-      if (!t.rango_fin) {
-        continue;
-      }
-      for (auto e = exportados_.rbegin(); e != exportados_.rend() && e->serie == export_serie_; ++e) {
-        if (e->inicio < t.rango_fin && t.rango_inicio < e->fin) {
-          bajo_textura = true;
-          break;
-        }
+    TexturasBajoExportaciones();
+  }
+}
+
+void RenderDk::TexturasBajoExportaciones() {
+  ++export_serie_;
+  // The draws' per-fetch texture cache asks again only when an exported range lies under a texture (PrepararTextura
+  // rechecks those): bumped every frame, each draw looked its textures up again (1 -> 5.8 us a draw in Halo 3).
+  bool bajo_textura = false;
+  for (auto it = texturas_.begin(); it != texturas_.end() && !bajo_textura; ++it) {
+    const TexturaDk& t = it->second;
+    if (!t.rango_fin) {
+      continue;
+    }
+    for (auto e = exportados_.rbegin(); e != exportados_.rend() && e->serie == export_serie_; ++e) {
+      if (e->inicio < t.rango_fin && t.rango_inicio < e->fin) {
+        bajo_textura = true;
+        break;
       }
     }
-    if (bajo_textura) {
-      ++generacion_texturas_;
-    }
+  }
+  if (bajo_textura) {
+    ++generacion_texturas_;
   }
 }
 
@@ -3577,6 +3759,7 @@ void RenderDk::InformePeriodico() {
     informe_espera_ns_ = nucleo_.NsEsperandoValla();
     informe_saltados_ = borrados_saltados_;
     informe_z_temprana_ = dibujos_z_temprana_;
+    informe_z_tardia_estencil_ = dibujos_z_tardia_estencil_;
     informe_categorias_ = gpu_categorias_ns_;
     informe_sub_borrados_ = gpu_sub_borrados_ns_;
     informe_export_dibujos_ = export_dibujos_;
@@ -3636,12 +3819,13 @@ void RenderDk::InformePeriodico() {
   X360_INFORME(
       "[deko3d] por fotograma: GPU sombras {:.2f} ms, escena {:.2f}, reflejo {:.2f}, 320 {:.2f}, menores {:.2f}, copias "
       "{:.2f}, borrados {:.2f}, resto {:.2f}, escena sin profundidad {:.2f}, GPU parada entre trabajos {:.2f}; el anillo "
-      "espero a la GPU {:.2f} ms; borrados saltados {:.1f}; dibujos con Z temprana {:.0f}",
+      "espero a la GPU {:.2f} ms; borrados saltados {:.1f}; dibujos con Z temprana {:.0f}, tardia por escribir estencil {:.0f}",
       ms(kGpuSombras), ms(kGpuEscena), ms(kGpuReflejo), ms(kGpu320), ms(kGpuMenores), ms(kGpuCopias), ms(kGpuBorrados),
       ms(kGpuOtros), ms(kGpuEscenaSinProfundidad), ms(kGpuHuecoEntreTrabajos),
       double(nucleo_.NsEsperandoValla() - informe_espera_ns_) / 1e6 / fotogramas,
       double(borrados_saltados_ - informe_saltados_) / fotogramas,
-      double(dibujos_z_temprana_ - informe_z_temprana_) / fotogramas);
+      double(dibujos_z_temprana_ - informe_z_temprana_) / fotogramas,
+      double(dibujos_z_tardia_estencil_ - informe_z_tardia_estencil_) / fotogramas);
   X360_INFORME("[deko3d] por fotograma, GPU parada: antes de la copia a la pantalla {:.2f} ms, la copia {:.2f}, "
                "despues {:.2f}",
                double(hueco_ns_[0]) / 1e6 / fotogramas, double(hueco_ns_[1]) / 1e6 / fotogramas,
@@ -3693,6 +3877,18 @@ void RenderDk::InformePeriodico() {
                double(export_escritos_ - informe_export_escritos_) / fotogramas,
                double(export_fuera_ - informe_export_fuera_) / fotogramas, export_registros_, export_llenos_,
                export_esperas_);
+  X360_INFORME("[deko3d] exportacion en la CPU por fotograma: {:.1f} dibujos, {:.0f} puntos, {:.2f} ms, {:.1f} olvidos de "
+               "vertices; {} sin programa o sin textura en total",
+               double(export_cpu_dibujos_ - informe_export_cpu_[0]) / fotogramas,
+               double(export_cpu_puntos_ - informe_export_cpu_[1]) / fotogramas,
+               double(export_cpu_ns_ - informe_export_cpu_[2]) / fotogramas / 1e6,
+               double(export_cpu_olvidos_ - informe_export_cpu_[3]) / fotogramas, export_cpu_no_);
+  informe_export_cpu_[0] = export_cpu_dibujos_;
+  informe_export_cpu_[1] = export_cpu_puntos_;
+  informe_export_cpu_[2] = export_cpu_ns_;
+  informe_export_cpu_[3] = export_cpu_olvidos_;
+  X360_INFORME("[deko3d] lecturas de exportaciones con datos viejos: {} del fotograma anterior, {} del mismo, en total",
+               export_viejas_, export_mismo_);
   X360_INFORME("[deko3d] envios parciales antes de esperar exportaciones: {} en total", envios_parciales_);
   const auto us = [&](uint32_t e) { return dibujos ? double(ns_etapas_[e] - informe_etapas_[e]) / double(dibujos) / 1e3 : 0.0; };
   static constexpr const char* kFasesSm[3] = {"mirando", "APLICANDO", "apagada"};

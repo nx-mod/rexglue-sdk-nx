@@ -267,6 +267,8 @@ function(rexglue_switch_add_deko3d target_name)
         # geometry. A game feeds it from its ring reader and plugs its effects in through rex::x360::RenderHooks.
         "${_root}/src/x360/deko/destinos.cpp"
         "${_root}/src/x360/deko/dibujos.cpp"
+        "${_root}/src/x360/deko/export_cpu.cpp"
+        "${_root}/src/graphics/format/ucode.cpp"  # the opcode tables export_cpu.cpp reads
         "${_root}/src/x360/deko/texturas.cpp"
         "${_root}/src/x360/deko/geometria.cpp")
     enable_language(C)  # uam has C sources (Mesa's preprocessor)

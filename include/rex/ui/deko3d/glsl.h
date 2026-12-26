@@ -46,6 +46,7 @@ struct GlslDeko {
   // What each of those reads around vertex i (the translator's "// xeno_vf" lines): dwords i * stride + [min, max).
   // Stride 0 = unknown or mixed: the whole buffer.
   std::array<uint32_t, 16> zancada_vf{};
+  uint32_t vf_calculados = 0;  // bindings read at a computed index: the whole buffer (their stride is 0)
   std::array<int32_t, 16> minimo_vf{}, maximo_vf{};
   std::string error;
   // Shapes that compile but that uam is known to get wrong (HowToDeko3d.md, section 6): a dynamic component

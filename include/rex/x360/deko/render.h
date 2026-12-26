@@ -116,6 +116,8 @@ struct ImagenDk {
   uint8_t s_motivo = 0;  // diagnostic: what last wrote this image in sample space (RenderDk::ms_motivo_)
 };
 
+struct ProgramaExport;  // export_cpu.h
+
 // A texture the game reads from its memory, with what decides when to look at its bytes again.
 struct TexturaDk {
   ImagenDk imagen;
@@ -439,6 +441,7 @@ class RenderDk final : public DestinosNativos {
     std::array<uint32_t, 16> zancada_vf{};
     std::array<int32_t, 16> minimo_vf{}, maximo_vf{};
     bool exporta = false;  // a vertex shader that writes memory (memory export)
+    bool exporta_cruda = false;  // it stores its exports unpacked (xeno_memexport_crudo)
   };
   InfoShader& InfoDe(const EntradaShader& entrada);
 
@@ -449,7 +452,8 @@ class RenderDk final : public DestinosNativos {
   static constexpr uint32_t kDwordsExportRanura = 1u << 20;  // 4 MB a slot
   static constexpr uint32_t kFlujosExport = 8;
   struct RegionExport {
-    uint32_t dword = 0, capacidad = 0;
+    uint32_t dword = 0, capacidad = 0;  // in records of 2 dwords
+    bool cruda = false;                 // unpacked elements of 4 records (rex/x360/deko/export_crudo.h)
     uint32_t n_flujos = 0;
     std::array<std::pair<uint32_t, uint32_t>, kFlujosExport> flujos{};  // guest byte address, bytes
   };
@@ -463,7 +467,7 @@ class RenderDk final : public DestinosNativos {
   // A draw about to read guest memory that an earlier frame's exports are still writing (not applied yet): waits for
   // that work and applies them, oldest first (the H3Recomp PC port's SyncMemExportsFor). This frame's own exports are
   // not waited for: every particle update writes the same streams, and waiting on them would stall each one.
-  void SincronizarExportaciones(uint32_t inicio, uint32_t fin);
+  void SincronizarExportaciones(uint32_t inicio, uint32_t fin, uint64_t huella);  // huella: the reading shader's
   // ---- Real 4x MSAA (deko_msaa_real). A 4x surface's target lives in sample space (2x2 samples a pixel, the image
   // at twice the pitch: what the EDRAM aliasing, the resolves and the tiles work on). Drawn there, every pixel shader
   // ran once a sample; the Xenos shades once a pixel. A 4x pass now draws into a multisampled companion at pixel size
@@ -506,7 +510,21 @@ class RenderDk final : public DestinosNativos {
   uint64_t informe_contenidos_llevados_ = 0, informe_baldosas_traidas_ = 0;
   DkShader fs_copia_color_ms_{};  // kFsCopiaColor from a 4x companion
   bool fs_copia_color_ms_valido_ = false;
-  void ReservarExportacion(const uint32_t* r, uint32_t vertices, uint32_t& dword, uint32_t& capacidad);
+  void ReservarExportacion(const uint32_t* r, uint32_t vertices, bool cruda, uint32_t& dword, uint32_t& capacidad);
+  // The streams of a draw that exports, from its float constants: guest address and bytes.
+  uint32_t FlujosDeExport(const uint32_t* r, std::array<std::pair<uint32_t, uint32_t>, kFlujosExport>& flujos) const;
+  // Runs the draw's vertex shader on the CPU (export_cpu.h, deko_export_cpu): guest memory has its exports when this
+  // returns, for the draws after it. False when it is left to the GPU. `pinta`: it may also paint something.
+  bool ExportarEnCpu(const PeticionDibujo& p, uint32_t primero, uint32_t cuenta, bool& pinta);
+  // Before guest memory [inicio, fin) is read through the vertex caches: they forget it if the CPU exported there.
+  void OlvidarExportadas(uint32_t inicio, uint32_t fin);
+  void TexturasBajoExportaciones();  // exportados_ has new ranges: the textures over them are looked up again
+  void AvisarTexturasExportadas();  // the same for textures, before a draw that is not an export
+  std::unordered_map<uint64_t, std::shared_ptr<const ProgramaExport>> programas_export_;  // by microcode; null: refused
+  std::vector<std::pair<uint32_t, uint32_t>> exportadas_vertices_, exportadas_texturas_;  // [from, to) since the last time
+  std::array<uint64_t, 128> paginas_textura_{};  // 64 KB pages of guest memory under a texture ever checked
+  uint64_t export_cpu_dibujos_ = 0, export_cpu_puntos_ = 0, export_cpu_ns_ = 0, export_cpu_no_ = 0, export_cpu_olvidos_ = 0;
+  uint64_t informe_export_cpu_[4] = {};
   void AplicarExportaciones(uint32_t ranura, bool en_medio);  // en_medio: inside a work (the geometry store forgets)
   DkMemBlock export_bloque_ = nullptr;
   uint32_t* export_cpu_ = nullptr;
@@ -531,6 +549,8 @@ class RenderDk final : public DestinosNativos {
   uint64_t export_serie_ = 0;  // goes up each time records are written
   uint64_t export_dibujos_ = 0, export_registros_ = 0, export_escritos_ = 0, export_fuera_ = 0, export_llenos_ = 0;
   uint64_t export_esperas_ = 0, envios_parciales_ = 0;
+  uint64_t export_viejas_ = 0, export_mismo_ = 0;  // reads that got old data: a frame not done yet, this same frame
+  std::vector<uint64_t> export_lectores_;          // the shaders already named in the log for it
   uint64_t informe_export_dibujos_ = 0, informe_export_escritos_ = 0, informe_export_fuera_ = 0;
   void RecogerCompilaciones();
 
@@ -649,6 +669,7 @@ class RenderDk final : public DestinosNativos {
   uint64_t borrados_saltados_ = 0;
   // Pixel shader variants in use (report): early depth, glow natural or soft.
   uint64_t dibujos_z_temprana_ = 0, dibujos_resplandor_ = 0;
+  uint64_t dibujos_z_tardia_estencil_ = 0;  // only test depth and can discard, but write stencil: tested after the shader
   uint64_t dibujos_con_signo_ = 0, dibujos_sin_signo_ = 0;  // since the last report
 
   // Textures, samplers, descriptors. Image descriptors: 0-2 the empty 2D, 3D and cube textures, then on demand.
@@ -845,6 +866,8 @@ class RenderDk final : public DestinosNativos {
   std::array<uint64_t, 6> ns_sub_estado_{}, informe_sub_estado_{};
   uint64_t informe_dedupe_bytes_ = 0;
   uint64_t informe_copias_3d_ = 0, informe_barreras_fragmentos_ = 0, informe_frontales_ = 0, informe_bandas_ = 0;
+  bool franja_pase_ = false;
+  uint32_t franja_ = 0, franja_total_ = 0, franja_y_ = 0;  // the draw's own (PeticionDibujo)
   // Framing cache (generacion_encuadre and the pass)
   uint64_t encuadre_generacion_ = UINT64_MAX;
   uint64_t encuadre_pase_serie_ = UINT64_MAX;
@@ -882,6 +905,8 @@ class RenderDk final : public DestinosNativos {
                    uint32_t vmin, const uint64_t claves[5], const float viewport[6], const float ndc[4]);
   uint32_t planos_frontal_ = 0;
   uint32_t visor_fotogramas_ = 0;
+  uint32_t visor_bordes_ = 0;
+  uint64_t visor_borde_ = 0;
   uint64_t visor_actual_ = 0, visor_siguiente_ = 0;
   std::vector<uint32_t> indices_parche_;  // the triangles of the current patch draw
   std::set<uint64_t> firmas_plano_;
@@ -923,6 +948,7 @@ class RenderDk final : public DestinosNativos {
   uint64_t informe_subidas_ = 0, informe_bytes_subidos_ = 0, informe_ns_grabando_ = 0, informe_lecturas_ = 0;
   uint64_t informe_gpu_ns_ = 0, informe_gpu_trabajos_ = 0, informe_espera_ns_ = 0, informe_saltados_ = 0;
   uint64_t informe_z_temprana_ = 0;
+  uint64_t informe_z_tardia_estencil_ = 0;
   std::array<uint64_t, kGpuCategorias> informe_categorias_{};
 };
 

@@ -66,6 +66,10 @@ struct PeticionDibujo {
    * up too often only causes extra work, never a wrong draw.
    */
   uint64_t generacion_fetch = 0;             // changes when 0x4800-0x48BF are written (fetch constants)
+  // A tiling strip drawn at full height: a scissor of rows 0..franja becomes 0..franja_total (0 = as it is), and
+  // everything moves down franja_y rows. A change of any of them needs another generacion_encuadre.
+  uint32_t franja = 0, franja_total = 0, franja_y = 0;
+  bool franja_pase = false;  // its targets hold every strip's rows, not only what fits in the EDRAM
   uint64_t generacion_encuadre = 0;          // viewport, tijera, recorte, modo de rasterizado
   // kVeg* flags (nfsmw_nativo_ganchos.h) of the record the draw comes with; 0 = no verdict from the game
   // (nfsmw_d3d_vegetacion_juego).

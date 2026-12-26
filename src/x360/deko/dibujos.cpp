@@ -81,6 +81,10 @@ REXCVAR_DEFINE_BOOL(nfsmw_nativo_sin_desenfoque, true, "NFSMW",
                     "Quitar el desenfoque radial de la composicion final. Son 7 de los 12 muestreos del "
                     "unico cuadrilatero a pantalla completa del posproceso (1,5-2,0 ms reales). Se pierde "
                     "el difuminado de los bordes al acelerar y con el NOS: la imagen queda mas nitida");
+REXCVAR_DEFINE_BOOL(deko_export_cpu, true, "deko3d",
+                    "Draws whose vertex shader writes guest memory (Halo 3's particles and water detail) run on the CPU, "
+                    "so the draws after them read what they wrote. false = on the GPU, a few frames late")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(deko_parches, true, "deko3d", "Triangle patches with adaptive tessellation (Halo 3's water). false = not drawn")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(deko_exponente_texturas, true, "deko3d",
@@ -305,6 +309,18 @@ inline uint64_t ClaveFetch(const uint32_t* f) {
   h = (h ^ (h >> 31) ^ b) * 0x94D049BB133111EBull;
   h = (h ^ (h >> 29) ^ c) * 0xBF58476D1CE4E5B9ull;
   return h ^ (h >> 32);
+}
+
+// Whether a draw leaves the stencil plane as it is: the test is off, or every outcome keeps the value or writes no bit
+// (Halo 3 leaves the test on in nearly every draw of its scene). The test itself may still reject pixels: doing that
+// before the shader gives the same image. Bits 11-19 are the front face's outcomes, 23-31 the back's (bit 7: it has its own).
+bool EstencilNoEscribe(uint32_t control, uint32_t frente, uint32_t dorso) {
+  if (!(control & 0x1)) {
+    return true;
+  }
+  const bool cara_frente = ((control >> 11) & 0x1FF) == 0 || ((frente >> 16) & 0xFF) == 0;
+  const bool cara_dorso = !((control >> 7) & 0x1) || ((control >> 23) & 0x1FF) == 0 || ((dorso >> 16) & 0xFF) == 0;
+  return cara_frente && cara_dorso;
 }
 
 // layout(early_fragment_tests) in the GLSL of a pixel shader: before its first declaration, after every preprocessor
@@ -706,6 +722,18 @@ void RenderDk::AnotarPlano(const PeticionDibujo& p, const uint32_t* r, const Ent
   // Halo 3's HUD pieces (one vertex shader bends them all to the visor): every draw of one frame in 200, 5 times.
   constexpr uint64_t kVsVisor = 0x5BEDC0482F05959Eull;
   bool visor = false;
+  // The visor's outline (its largest pieces): the colours and opacity the game gives it, one frame in 10.
+  if (elementos == 384 && fotograma_ % 10 == 0 && fotograma_ != visor_borde_ && visor_bordes_ < 400 &&
+      InfoDe(*p.vs).huella == kVsVisor && InfoDe(ps).huella == 0x1A6751E3827FB98Aull) {
+    visor_borde_ = fotograma_;
+    ++visor_bordes_;
+    std::string c;
+    for (const uint32_t i : {0u, 24u, 25u, 26u, 27u, 30u, 31u}) {
+      const uint32_t* k = r + gr::XE_GPU_REG_SHADER_CONSTANT_256_X + i * 4;
+      c += fmt::format(" {}({:.4g} {:.4g} {:.4g} {:.4g})", i, Flotante(k[0]), Flotante(k[1]), Flotante(k[2]), Flotante(k[3]));
+    }
+    REXLOG_INFO("[deko3d] borde del visor: fotograma {}{}", fotograma_, c);
+  }
   if (InfoDe(*p.vs).huella == kVsVisor && visor_fotogramas_ <= 5) {
     if (fotograma_ >= visor_siguiente_) {
       visor_actual_ = fotograma_;
@@ -822,6 +850,7 @@ uint32_t RenderDk::CalcularEncuadre(const uint32_t* r, uint32_t vte, bool sin_re
     centro_x += float(ventana_x);
     centro_y += float(ventana_y);
   }
+  centro_y += float(franja_y_);
   if (pase_escala_ != 1.0f) {
     escala_x *= pase_escala_;
     centro_x *= pase_escala_;
@@ -870,6 +899,11 @@ uint32_t RenderDk::CalcularEncuadre(const uint32_t* r, uint32_t vte, bool sin_re
     x1 += ventana_x;
     y1 += ventana_y;
   }
+  if (franja_total_ && y0 == 0 && y1 == int32_t(franja_)) {
+    y1 = int32_t(franja_total_);
+  }
+  y0 += int32_t(franja_y_);
+  y1 += int32_t(franja_y_);
   if (pase_escala_ != 1.0f) {
     x0 = int32_t(std::floor(float(x0) * pase_escala_));
     y0 = int32_t(std::floor(float(y0) * pase_escala_));
@@ -951,7 +985,7 @@ bool RenderDk::EmpezarPase(const uint64_t claves[5], uint32_t pitch) {
         }
         const bool doble = i < 4 && (formato == 5 || formato == 7 || formato == 15);
         const uint32_t losas = ((uint32_t(claves[i] & 0xFFFF) + 79) / 80) * (doble ? 2 : 1);
-        if (losas && fin > base) {
+        if (!franja_pase_ && losas && fin > base) {
           limite = std::min(limite, (fin - base) / losas * 16);
         }
       }
@@ -1222,6 +1256,7 @@ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
       info.minimo_vf = g.minimo_vf;
       info.maximo_vf = g.maximo_vf;
       info.exporta = entrada.vertices && entrada.glsl.find("xeEscritos |=") != std::string::npos;
+      info.exporta_cruda = info.exporta && entrada.glsl.find("xeno_memexport_crudo(") != std::string::npos;
       info.interpoladores_listos = true;
     }
     return info;
@@ -1491,6 +1526,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     marca_etapa = ahora;
     espera_etapa = espera;
   };
+  franja_pase_ = p.franja_pase;
   // A guest wait for the GPU: the game may rewrite vertex memory it already drew from (DedupeVertices).
   if (const uint32_t sinc = g_sincronizaciones_anillo.load(std::memory_order_relaxed); sinc != dedupe_sinc_vista_) {
     dedupe_sinc_vista_ = sinc;
@@ -1590,7 +1626,20 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   const bool sin_recorte = (r[gr::XE_GPU_REG_PA_CL_CLIP_CNTL] >> 16) & 0x1;
   const uint32_t modo_sc = r[gr::XE_GPU_REG_PA_SU_SC_MODE_CNTL];
   // A vertex shader that writes memory (memory export: Halo 3's particles): drawn even when it paints nothing.
-  const bool exporta = InfoDe(*p.vs).exporta && export_bloque_;
+  bool exporta = InfoDe(*p.vs).exporta && export_bloque_;
+  static const bool export_cpu = REXCVAR_GET(deko_export_cpu);
+  if (exporta && export_cpu && fuente == uint32_t(xenos::SourceSelect::kAutoIndex)) {
+    bool pinta = false;
+    if (p.franja_y || ExportarEnCpu(p, r[gr::XE_GPU_REG_VGT_INDX_OFFSET] & 0xFFFFFF, cuenta, pinta)) {
+      if (!pinta) {
+        return true;
+      }
+      exporta = false;  // its exports are done: the GPU only paints
+    }
+  }
+  if (!exportadas_texturas_.empty()) {
+    AvisarTexturasExportadas();
+  }
   if (((modo_sc >> 3) & 0x3) == 2 && ((modo_sc >> 5) & 0x7) != 2) {
     return Rechazar(4, "poligonos dibujados como puntos o lineas");
   }
@@ -1619,6 +1668,16 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     const uint32_t formato = (info >> 16) & 0xF;
     if (!DestinoComoRgba8(formato)) {
       return Rechazar(200 + formato, "formato de destino de color todavia no soportado");
+    }
+    // Two targets on one EDRAM base: the lower index is drawn, as in Xenia. One image in two slots is undefined on the
+    // GPU. Halo 3's lighting does it (found by halo-3-recomp, https://github.com/george0815/halo-3-recomp, MIT).
+    bool repetido = false;
+    for (uint32_t j = 0; j < i; ++j) {
+      repetido |= claves[j] && (uint32_t(claves[j] >> 24) & 0xFFF) == (info & 0xFFF);
+    }
+    if (repetido) {
+      Avisar(43, "dos destinos de color en la misma base: se dibuja el primero");
+      continue;
     }
     claves[i] = (uint64_t(1) << 63) | (uint64_t(info & 0xFFF) << 24) | (uint64_t(formato) << 16) | pitch;
     mascaras |= mascara << (i * 4);
@@ -1821,6 +1880,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     if (!necesarios || direccion + inicio + necesarios > kMemoriaFisica) {
       return Rechazar(12, "vertices fuera de la memoria");
     }
+    OlvidarExportadas(uint32_t(direccion + inicio), uint32_t(direccion + inicio + necesarios));
     origenes[b] = {memoria_->TranslatePhysical(uint32_t(direccion + inicio)), static_cast<xenos::Endian>(d1 & 0x3),
                    uint32_t(necesarios)};
     bytes_vertices += (uint32_t(necesarios) + 15) & ~15u;
@@ -2060,7 +2120,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       }
       bytes = std::min<uint32_t>(bytes, 4u << 20);
       if (bytes && export_bloque_) {
-        SincronizarExportaciones(direccion + inicio, direccion + inicio + bytes);  // an earlier frame's exports first
+        SincronizarExportaciones(direccion + inicio, direccion + inicio + bytes, info.huella);  // an earlier frame's exports first
+        OlvidarExportadas(direccion + inicio, direccion + inicio + bytes);
       }
       buferes_vf[n_buferes_vf++] = {e->vertices ? DkStage_Vertex : DkStage_Fragment, b,
                                     bytes ? memoria_->TranslatePhysical(direccion + inicio) : nullptr,
@@ -2109,6 +2170,15 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         continue;
       }
     }
+    // The same range already copied in this work slot: bound again (many particle draws read one whole buffer). Its own
+    // key: a vertex stream's copy of the range is only 16-byte aligned.
+    const uint64_t direccion_cpu = uint64_t(reinterpret_cast<uintptr_t>(v.datos)) | 1;  // guest data is 4-byte aligned
+    const uint32_t clave_orden = uint32_t(v.orden);
+    uint64_t ya = 0;
+    if (v.bytes && dedupe_.Buscar(direccion_cpu, v.bytes, clave_orden, ya)) {
+      dkCmdBufBindStorageBuffer(cmd, v.etapa, v.enlace, DkGpuAddr(ya) - v.inicio, tam + v.inicio);
+      continue;
+    }
     const deko::Subida s = nucleo_.Reservar(tam, DK_UNIFORM_BUF_ALIGNMENT);
     if (!s) {
       return Rechazar(13, "sin sitio en el anillo de subida");
@@ -2117,6 +2187,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       CopiarVertices(TrabajoCopia{v.datos, s.cpu, v.bytes / 4, v.orden});  // byte-swapped as vertex data
     }
     std::memset(s.cpu + v.bytes, 0, tam - v.bytes);  // only the padding: the ring is CPU-uncached
+    if (v.bytes) {
+      dedupe_.Anotar(direccion_cpu, v.bytes, clave_orden, uint64_t(s.gpu));
+    }
     dkCmdBufBindStorageBuffer(cmd, v.etapa, v.enlace, s.gpu - v.inicio, tam + v.inicio);
   }
   if (bloque_halo) {
@@ -2143,6 +2216,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     tijera = encuadre_tijera_;
     vacio = encuadre_vacio_;
   } else {
+    franja_ = p.franja;
+    franja_total_ = p.franja_total;
+    franja_y_ = p.franja_y;
     vacio = CalcularEncuadre(r, vte, sin_recorte, modo_sc, viewport, ndc, tijera);
     std::memcpy(encuadre_viewport_, viewport, sizeof(viewport));
     std::memcpy(encuadre_ndc_, ndc, sizeof(ndc));
@@ -2155,7 +2231,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // samples in all): the console draws nothing below them. Halo 3's 4x menu tiles keep 160 of the pass's rows;
   // drawn whole, each tile shaded the full screen and marked the other targets' tiles as its own. Not for the
   // shadow targets, larger here than on the console.
-  if (!vacio && !destino_sombras) {
+  if (!vacio && !destino_sombras && !franja_pase_) {
     const uint32_t info = r[gr::XE_GPU_REG_RB_SURFACE_INFO];
     const uint32_t muestras_4x = ((info >> 16) & 0x3) == 2 ? 2 : 1;
     const uint32_t filas_por_franja = ((info >> 16) & 0x3) ? 8 : 16;
@@ -2308,12 +2384,16 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   if (ps && claves[4] && mascaras && REXCVAR_GET(nfsmw_nativo_z_temprana)) {
     const bool prueba_z = (control_profundidad >> 1) & 0x1;
     const bool escribe_z = prueba_z && ((control_profundidad >> 2) & 0x1);
-    const bool estencil = control_profundidad & 0x1;
     const bool ps_escribe_z = ps->salidas & 0x10;
     const bool tardio = (especializacion & 0x2) || ps->descarta || ps_escribe_z;
-    if (prueba_z && tardio && !escribe_z && !ps_escribe_z && !estencil && !clase.pantalla_completa_sin_z) {
-      variante_ps |= kVarianteZTemprana;
-      ++dibujos_z_temprana_;
+    if (prueba_z && tardio && !escribe_z && !ps_escribe_z && !clase.pantalla_completa_sin_z) {
+      if (EstencilNoEscribe(control_profundidad, r[gr::XE_GPU_REG_RB_STENCILREFMASK],
+                            r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF])) {
+        variante_ps |= kVarianteZTemprana;
+        ++dibujos_z_temprana_;
+      } else {
+        ++dibujos_z_tardia_estencil_;
+      }
     }
   }
   compartidas[64] = (r[kRegBooleanos] & 0xFFFF) | ((r[kRegBooleanos + 4] & 0xFFFF) << 16);
@@ -2336,7 +2416,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   compartidas[161] = 0;
   compartidas[162] = 0;
   if (exporta) {
-    ReservarExportacion(r, con_indices ? n_indices : cuenta, compartidas[161], compartidas[162]);
+    ReservarExportacion(r, con_indices ? n_indices : cuenta, InfoDe(*p.vs).exporta_cruda, compartidas[161], compartidas[162]);
   }
   // Byte 640: host pixels per guest pixel along each axis (2 on a 4x MSAA target, drawn in sample space): the
   // translated pixel shaders' screen position (param_gen) is the guest pixel's.
