@@ -32,6 +32,13 @@
 #include <rex/ppc/vmx.h>
 #include <rex/types.h>
 #include <rex/ppc/recompiled_code.h>
+
+#if !defined(__clang__) && defined(__GNUC__)
+// GCC has no rotate builtins.
+#include <bit>
+#define __builtin_rotateleft32(x, n) std::rotl(static_cast<u32>(x), static_cast<int>(n))
+#define __builtin_rotateleft64(x, n) std::rotl(static_cast<u64>(x), static_cast<int>(n))
+#endif
 #include <rex/ppc/image.h>
 #include <rex/logging/log_category.h>
 #include <rex/chrono.h>

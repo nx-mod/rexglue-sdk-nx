@@ -41,4 +41,7 @@ function (rexglue_configure_module_target target_name)
 
   rexglue_apply_target_settings(${target_name})
   rexglue_link_host_allocator(${target_name})
+  if (REXGLUE_PLATFORM_SWITCH)
+    rexglue_switch_link_module(${target_name} HOST ${ARG_HOST})
+  endif ()
 endfunction ()

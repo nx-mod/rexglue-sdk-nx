@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -162,9 +163,17 @@ void DumpImage(const rex::kernel::XEXModule& xex, std::string_view dll_name) {
   }
   const auto view = BinaryView::FromModule(xex);
   const u32 base = xex.GetBaseAddress();
-  if (const u8* image = view.Translate(base)) {
-    std::ofstream(out, std::ios::binary)
-        .write(reinterpret_cast<const char*>(image), static_cast<std::streamsize>(view.GetImageSize()));
+  std::vector<char> image(view.GetImageSize());  // the parts outside the sections stay zero
+  for (const auto& section : view.GetSections()) {
+    const size_t offset = section.base_address - base;
+    if (offset < image.size()) {
+      std::memcpy(image.data() + offset, section.data,
+                  std::min<size_t>(section.size, image.size() - offset));
+    }
+  }
+  std::ofstream file(out, std::ios::binary);
+  if (!file.write(image.data(), static_cast<std::streamsize>(image.size()))) {
+    REXCG_ERROR("REXGLUE_DUMP_IMAGE: cannot write {}", rex::string::PathToUTF8(out));
   }
 }
 

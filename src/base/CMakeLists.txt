@@ -103,6 +103,8 @@ if (REXGLUE_PLATFORM_SWITCH)
             switch/switch_libc_supplement.c
             switch/threading_switch.cpp
   )
+  # The precompiled header is C++.
+  set_source_files_properties(switch/switch_libc_supplement.c PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 elseif (WIN32)
   target_sources(
     rexbase
@@ -188,6 +190,10 @@ set(REXGLUE_IMGUI_SOURCES
 target_sources(rexbase PRIVATE ${REXGLUE_IMGUI_SOURCES})
 set_source_files_properties(${REXGLUE_IMGUI_SOURCES} PROPERTIES COMPILE_OPTIONS -w)
 target_compile_definitions(rexbase PUBLIC "IMGUI_USER_CONFIG=\"rex/ui/imgui_config.h\"")
+if (REXGLUE_PLATFORM_SWITCH)
+  # Its default "open in shell" uses fork, execvp and waitpid, which Horizon lacks.
+  target_compile_definitions(rexbase PRIVATE IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS)
+endif ()
 target_include_directories(rexbase PUBLIC $<BUILD_INTERFACE:${REXGLUE_IMGUI_DIR}>)
 target_include_directories(rexbase SYSTEM PRIVATE ${REXGLUE_ROOT}/thirdparty/stb)
 target_sources(rexbase PRIVATE $<TARGET_OBJECTS:zstd-decompress>)
@@ -220,7 +226,8 @@ target_link_libraries(
 if (WIN32)
   target_link_libraries(rexbase PRIVATE winmm ws2_32)
 elseif (REXGLUE_PLATFORM_SWITCH)
-  # iconv is in newlib.
+  # portlibs' libiconv, whose header hides newlib's.
+  target_link_libraries(rexbase PUBLIC iconv)
 else ()
   find_package(Iconv REQUIRED)
   target_link_libraries(rexbase PUBLIC Iconv::Iconv)

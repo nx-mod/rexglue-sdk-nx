@@ -564,6 +564,11 @@ function (rexglue_configure_target target_name)
   rexglue_apply_target_settings(${target_name})
   rexglue_link_host_allocator(${target_name})
 
+  if (REXGLUE_PLATFORM_SWITCH)
+    rexglue_switch_configure_target(${target_name})
+    return()
+  endif ()
+
   if (WIN32)
     set(optimus_source "${CMAKE_CURRENT_BINARY_DIR}/${target_name}_optimus.cpp")
     configure_file(

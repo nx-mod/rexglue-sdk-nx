@@ -20,6 +20,7 @@ if (NOT WIN32
     AND NOT APPLE
     AND NOT ANDROID
     AND NOT REXGLUE_PLATFORM_SWITCH
+    AND NOT REXGLUE_TOOLS_ONLY
 )
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(X11_XCB REQUIRED x11-xcb)
