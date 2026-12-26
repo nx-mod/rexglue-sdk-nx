@@ -15,6 +15,12 @@
 #include <cstdint>
 #include <functional>
 
+#if REX_PLATFORM_SWITCH
+#include <switch.h>
+
+#include <imgui.h>
+#endif
+
 namespace rex::ui {
 
 struct ModuleOverlayContext;
@@ -27,6 +33,19 @@ class DebugOverlayDialog : public DialogBase {
   bool Draw(ImGuiIO& io) override;
 
  private:
+#if REX_PLATFORM_SWITCH
+  /** Restores the saved position, moves the window with L+R and the right stick, and saves it. */
+  void PlaceWindow(const ImGuiIO& io);
+  void SavePosition(const ImGuiIO& io);
+
+  PadState pad_{};
+  /** Top left corner as a fraction of the display, so that it holds on a television too. */
+  ImVec2 position_{-1.0f, -1.0f};
+  ImVec2 saved_{-1.0f, -1.0f};
+  ImVec2 display_{};
+  f64 moved_at_ = 0.0;
+  bool started_ = false;
+#endif
   const ModuleOverlayContext& context_;
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
   static constexpr size_t kFrameHistorySize = 120;

@@ -4,6 +4,14 @@
 #include <imgui.h>
 
 #include <rex/ui/style.h>
+#if REX_PLATFORM_SWITCH
+#include <rex/platform/file.h>
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#endif
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
 #include <rex/platform/perf.h>
 #include <cinttypes>
@@ -27,15 +35,89 @@ DebugOverlayDialog::DebugOverlayDialog(const ModuleOverlayContext& context) : co
 
 DebugOverlayDialog::~DebugOverlayDialog() {}
 
+#if REX_PLATFORM_SWITCH
+namespace {
+
+std::filesystem::path PositionFile() {
+  return rex::platform::GetExecutableFolder() / "overlay_depuracion.txt";
+}
+
+}  // namespace
+
+void DebugOverlayDialog::PlaceWindow(const ImGuiIO& io) {
+  if (!started_) {
+    started_ = true;
+    padInitializeAny(&pad_);
+    std::ifstream file(PositionFile());
+    ImVec2 read;
+    if (file >> read.x >> read.y && read.x >= 0.0f && read.x <= 1.0f && read.y >= 0.0f &&
+        read.y <= 1.0f) {
+      position_ = saved_ = read;
+    }
+  }
+  padUpdate(&pad_);
+  constexpr ::u64 kHold = HidNpadButton_L | HidNpadButton_R;
+  const HidAnalogStickState stick = padGetStickPos(&pad_, 1);
+  constexpr s32 kDeadZone = JOYSTICK_MAX / 5;
+  const bool tilted = std::abs(stick.x) > kDeadZone || std::abs(stick.y) > kDeadZone;
+  bool place = display_.x != io.DisplaySize.x || display_.y != io.DisplaySize.y;
+  display_ = io.DisplaySize;
+  if ((padGetButtons(&pad_) & kHold) == kHold && tilted && position_.x >= 0.0f) {
+    // Full tilt crosses 80% of the display height in a second, on both axes.
+    const f32 step = 0.8f * io.DisplaySize.y * io.DeltaTime / static_cast<f32>(JOYSTICK_MAX);
+    position_.x += static_cast<f32>(stick.x) * step / io.DisplaySize.x;
+    position_.y -= static_cast<f32>(stick.y) * step / io.DisplaySize.y;
+    moved_at_ = ImGui::GetTime();
+    place = true;
+  }
+  if (place && position_.x >= 0.0f) {
+    position_.x = std::clamp(position_.x, 0.0f, 0.95f);
+    position_.y = std::clamp(position_.y, 0.0f, 0.95f);
+    ImGui::SetNextWindowPos(
+        ImVec2(position_.x * io.DisplaySize.x, position_.y * io.DisplaySize.y));
+  }
+}
+
+void DebugOverlayDialog::SavePosition(const ImGuiIO& io) {
+  // The window's own place also follows a finger that drags it.
+  const ImVec2 window = ImGui::GetWindowPos();
+  const ImVec2 now(window.x / io.DisplaySize.x, window.y / io.DisplaySize.y);
+  // ImGui rounds to whole pixels: a smaller difference is the stick's fraction, which is kept.
+  if (std::abs(now.x - position_.x) * io.DisplaySize.x > 1.0f ||
+      std::abs(now.y - position_.y) * io.DisplaySize.y > 1.0f) {
+    if (position_.x < 0.0f) {
+      saved_ = now;  // the first place, not one the player chose
+    }
+    position_ = now;
+    moved_at_ = ImGui::GetTime();
+  }
+  if (ImGui::GetTime() - moved_at_ > 1.0 && (std::abs(position_.x - saved_.x) > 1e-3f ||
+                                             std::abs(position_.y - saved_.y) > 1e-3f)) {
+    std::ofstream(PositionFile(), std::ios::trunc)
+        << std::format("{:.4f} {:.4f}\n", position_.x, position_.y);
+    saved_ = position_;
+  }
+}
+#endif
+
 bool DebugOverlayDialog::Draw(ImGuiIO& io) {
   ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
+#if REX_PLATFORM_SWITCH
+  PlaceWindow(io);
+#endif
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
   ImGui::SetNextWindowSize(ImVec2(280, 280), ImGuiCond_FirstUseEver);
 #else
   ImGui::SetNextWindowSize(ImVec2(220, 60), ImGuiCond_FirstUseEver);
 #endif
   ImGui::SetNextWindowBgAlpha(context_.base.ui.GetStyle().metrics.window_alpha.hud);
-  if (ImGui::Begin("Debug##overlay", nullptr, ImGuiWindowFlags_NoCollapse)) {
+  // It only shows data, so it takes no focus from the title or from another menu.
+  if (ImGui::Begin("Debug##overlay", nullptr,
+                   ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoNavInputs |
+                       ImGuiWindowFlags_NoFocusOnAppearing)) {
+#if REX_PLATFORM_SWITCH
+    SavePosition(io);
+#endif
     if (FrameStatsProvider& provider = context_.frame_stats) {
       auto stats = provider();
       if (stats.frame_count > 0) {

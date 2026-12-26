@@ -23,6 +23,7 @@
 #include <rex/ui/style.h>
 #include <rex/utility.h>
 #include <rex/overlay_renderer.h>
+#include <rex/platform.h>
 
 #include "ui/overlay/console/model.h"
 #include "ui/overlay/console_host.h"
@@ -362,6 +363,10 @@ void UISystem::State::OpenWindow() {
   if (auto added = overlays->Add(kStandardOverlayEntries); !added) {
     REXUI_WARN("{}", added.error().message);
   }
+#if REX_PLATFORM_SWITCH
+  // There is no keyboard to open it with, so the FPS overlay shows from the start. L+R+Up hides it.
+  overlays->Show("debug", true);
+#endif
   WatchWindowSettings();
   if (input) {
     pointer_guard =
