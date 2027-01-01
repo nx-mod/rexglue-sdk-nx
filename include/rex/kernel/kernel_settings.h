@@ -29,6 +29,10 @@ class REX_KERNEL_API KernelSettings final : public SettingOwner {
               kLockedInGame);
   REX_SETTING(std::string, debug_text_encoding, "utf8",
               "Encoding of narrow debug text of the title", Allowed("utf8", "shift_jis"));
+  REX_SETTING(i32, main_thread_priority, 0x3A,
+              "Switch: Horizon priority of the thread a title names MAIN_THREAD (0x2E-0x3B, lower is more urgent; "
+              "0x3B shares turns with the other game threads)",
+              kInitOnly);
 
   KernelSettings();
 };

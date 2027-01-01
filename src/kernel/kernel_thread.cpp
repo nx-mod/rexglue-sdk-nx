@@ -153,6 +153,35 @@ KernelThread* KernelThread::GetCallingThread() {
   return thread;
 }
 
+#if REX_PLATFORM_SWITCH
+namespace {
+
+/** True on a game thread that runs above the others, see KernelThread::YieldTurn. */
+thread_local bool g_above_game_threads = false;
+
+}  // namespace
+#endif
+
+void KernelThread::RequestPriority(i32 priority) {
+  requested_priority_.store(priority, std::memory_order_release);
+  if (GetBoundCurrentThread() == this) {
+    TakeRequestedPriority();
+  }
+}
+
+void KernelThread::TakeRequestedPriority() {
+  [[maybe_unused]] const i32 wanted = requested_priority_.exchange(0, std::memory_order_acq_rel);
+#if REX_PLATFORM_SWITCH
+  if (wanted < 0x2E || wanted >= REX_SWITCH_PRIO_GUEST) {
+    return;
+  }
+  const bool accepted = RexSwitchSetCurrentThreadPriorityOk(wanted);
+  g_above_game_threads = accepted;
+  REXSYS_INFO("{}: runs above the other game threads, priority {:#x}{}", thread_name_, wanted,
+               accepted ? "" : " (refused)");
+#endif
+}
+
 void KernelThread::CheckStop() {
   KernelThread* self = GetBoundCurrentThread();
   if (!self || self->exiting_ || !self->IsRunning()) {
@@ -160,6 +189,9 @@ void KernelThread::CheckStop() {
   }
   if (self->suspend_deferred_.load(std::memory_order_acquire)) {
     self->TakeDeferredSuspend();
+  }
+  if (self->requested_priority_.load(std::memory_order_relaxed)) {
+    self->TakeRequestedPriority();
   }
   if (self->ShouldStop()) {
     throw rex::ThreadStop{self->stop_exit_code_.load(std::memory_order_acquire)};
@@ -1132,6 +1164,17 @@ void SetDelayObserverForTest(DelayObserver observer) {
   g_delay_observer.store(observer, std::memory_order_release);
 }
 
+void KernelThread::YieldTurn() {
+#if REX_PLATFORM_SWITCH
+  // Yielding only lets in threads of the same priority, and the one this thread waits for may be below it.
+  if (g_above_game_threads) {
+    rex::platform::SleepFor(std::chrono::microseconds(20));
+    return;
+  }
+#endif
+  rex::platform::MaybeYield();
+}
+
 X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
                              u64 interval) const {
   const auto duration = DelayFromTicks(static_cast<i64>(interval));
@@ -1164,7 +1207,7 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
             std::chrono::microseconds(seguidas < 4 ? 100 : seguidas < 12 ? 250 : 500));
         ultima = std::chrono::steady_clock::now();
       } else {
-        rex::platform::MaybeYield();
+        YieldTurn();
       }
     } else {
       rex::platform::MaybeYield();

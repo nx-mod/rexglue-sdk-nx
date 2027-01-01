@@ -388,6 +388,7 @@ These settings exist while the `rexkernel` SDK module is connected. Declared by 
 | `kernel.license_mask` | `u32` | `0` | locked in game | The license bits that `XamContentGetLicenseMask` returns to the game, combined with OR. |
 | `kernel.command_line` | `string` | `""` | locked in game | Command line arguments that the game sees after `default.xex`. |
 | `kernel.debug_text_encoding` | `string` | `"utf8"` |  | Encoding of the narrow [debug text of the title](../runtime/kernel.md#debug-text-of-the-title), `utf8` or `shift_jis`. |
+| `kernel.main_thread_priority` | `i32` | `0x3A` | init only | Switch: Horizon priority of the thread that a game names `MAIN_THREAD`, `0x2E` to `0x3B`. Lower is more urgent. At `0x3B` it shares turns with the other game threads. |
 
 ### title
 

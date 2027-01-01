@@ -251,6 +251,9 @@ class RenderDk final : public DestinosNativos {
   // Direct3D's fast clear: the bulk of a colour buffer is cleared by depth-only rectangles drawn through a 4x MSAA
   // depth view at the colour buffer's EDRAM base (the depth writes land in its memory); only the edges go through the
   // colour path. Here each image has its own memory, so the colour part is done directly: true if it was one.
+  // The depth part of that same clear: pending too if it is a whole one (true: nothing left to draw).
+  bool DeferDepthClear(const uint32_t* r, uint32_t cuenta);
+  uint64_t drawn_depth_clears_ = 0;
   bool BorradoRapidoD3D(const uint32_t* r, uint32_t cuenta);
   uint64_t borrados_rapidos_ = 0;
   void TraerBaldosas(ImagenDk& imagen, uint32_t filas);
@@ -294,6 +297,9 @@ class RenderDk final : public DestinosNativos {
     uint32_t formato_guest = 0;
     bool escrita = false;
   };
+  // The width of a texture resolved from its left edge: the one the draws sample it with if it has that pitch, otherwise
+  // the resolved one when it is narrower than the pitch by less than its 32-texel padding, otherwise the pitch.
+  uint32_t ResolvedWidth(uint32_t base, uint32_t height, uint32_t pitch, uint32_t resolved) const;
   Resuelta* ObtenerResuelta(uint32_t base, uint32_t ancho, uint32_t alto, uint32_t formato, bool intercambio_rb,
                             bool profundidad, uint32_t octavos = 8);
   Resuelta* BandaDe(uint32_t& base, uint32_t ancho, uint32_t alto_destino, uint32_t pitch, bool profundidad,
@@ -441,14 +447,22 @@ class RenderDk final : public DestinosNativos {
   // interpolators it keeps. nullptr if it cannot be had (logged once).
   // `variante_ps` (pixel shaders): kVariante* flags (nfsmw_dk_dibujos.cpp), part of the DKSH cache key; 0 is the
   // library's shader as is. `firmadas`: with deko::kSpecSinSignos, the texture slots that keep the sign code.
+  // `signos`: the slots' sign words, to have them in the code; until that version is compiled, one that reads them draws.
   const DkShader* ShaderDe(const EntradaShader& entrada, uint32_t especializacion, uint32_t salidas,
-                           uint32_t variante_ps = 0, uint64_t firmadas = 0);
+                           uint32_t variante_ps = 0, uint64_t firmadas = 0, const uint32_t* signos = nullptr);
   struct InfoShader {
     uint64_t huella = 0;      // HuellaSpirv
     uint64_t firmadas_anotadas = 0;  // the signed texture slots of its last draw that had some (the log)
     uint32_t mascara = ~0u;    // MascaraEspecializacion
     uint32_t interpoladores = 0;  // pixel shader: the locations it reads
     bool interpoladores_listos = false;
+    bool sizes_checked = false, asks_sizes = false;  // pixel shader: it asks for the size of a texture
+    uint32_t booleanos = 0;  // pixel shader: the booleans it uses (UsedBooleans)
+    struct BooleanValues {
+      uint32_t packed_values = 0, dibujos = 0;
+      bool baked = false;
+    };
+    BooleanValues boolean_values[8];
     uint32_t ubos = 0;                 // bit N: reads the UBO at binding N (3 = Halo 3's booleans and loops)
     uint32_t buffers = 0;              // bit N: reads storage buffer N (a vertex fetch with no element)
     std::array<uint8_t, 16> slots_vf{};  // the vertex fetch slot of each storage buffer
@@ -470,7 +484,7 @@ class RenderDk final : public DestinosNativos {
       uint64_t firmadas = 0;
       const DkShader* shader = nullptr;
     };
-    Ultimo ultimos[4];
+    Ultimo ultimos[8];
     uint32_t siguiente_ultimo = 0;
   };
   InfoShader& InfoDe(const EntradaShader& entrada);
@@ -541,6 +555,8 @@ class RenderDk final : public DestinosNativos {
   uint64_t borrados_rapidos_aplazados_ = 0, informe_borrados_rapidos_aplazados_ = 0;
   uint64_t borrados_llevados_ = 0, informe_borrados_llevados_ = 0;
   uint64_t informe_contenidos_llevados_ = 0, informe_baldosas_traidas_ = 0;
+  DkShader fs_plain_copy_{};  // kFsPlainCopy: the plain copies
+  bool fs_plain_copy_valid_ = false;
   DkShader fs_copia_color_ms_{};  // kFsCopiaColor from a 4x companion
   bool fs_copia_color_ms_valido_ = false;
   void ReservarExportacion(const uint32_t* r, uint32_t vertices, bool cruda, uint32_t& dword, uint32_t& capacidad);
@@ -644,6 +660,10 @@ class RenderDk final : public DestinosNativos {
   // as the EDRAM's bits would be read in the new format; a copy reads the owner.
   std::unordered_map<uint64_t, uint64_t> propietario_;
   void LlevarContenido(ImagenDk& origen, ImagenDk& destino, uint32_t formato_destino);
+  // The corner rectangle (game pixels) that the draw about to bind its pass paints over for certain, or nothing:
+  // LlevarContenido does not carry what is under it.
+  void FindCoveredArea(const PeticionDibujo& p, const uint64_t claves[5], uint32_t pitch, uint32_t mascaras, bool descarta);
+  uint32_t covered_width_ = 0, covered_height_ = 0;
   std::unordered_map<uint64_t, ImagenDk> profundidades_;
   // gpu.deko.escena_octavos = 0: the scene's scale follows the GPU's time (AjustarEscala, once a frame). The targets of
   // the scales not in use wait here, by scale and then as in destinos_ and profundidades_, so that everything that looks
@@ -660,6 +680,8 @@ class RenderDk final : public DestinosNativos {
     uint32_t cambios = 0, por_escala[9] = {};          // since the last report: changes, frames at each scale
   } auto_;
   std::unordered_map<uint32_t, Resuelta> resueltas_;
+  // The width the draws sample a resolved texture with, by height << 32 | address, where it was not the resolved one.
+  std::unordered_map<uint64_t, uint32_t> sampled_widths_;
   uint64_t bandas_resueltas_ = 0;  // resolves of a predicated-tiling band into a texture's lower rows
   // Resolved textures displaced from resueltas_ by another size at the same address, by ClaveOtra (base and size):
   // Halo 3 resolves the 1152x640 scene and a 288x160 downscale to the same address every frame, and both are
@@ -677,6 +699,8 @@ class RenderDk final : public DestinosNativos {
   DkGpuAddr lectura_gpu_ = 0;
   uint64_t lecturas_hechas_ = 0, lecturas_escritas_ = 0, lecturas_sin_sitio_ = 0;
   uint64_t siguiente_aviso_exposicion_ = 0;
+  float drawn_exposure_ = 0.0f;  // c0.x of the last draw's pixel shader: Halo 3 keeps its exposure there
+  float last_exposure_ = 0.0f;   // the one its brightness was measured with (LeerResuelta)
   std::array<uint64_t, 2048> dueno_baldosa_{};  // clave_edram of each EDRAM tile's last writer (0: none)
   uint64_t pase_numero_ = 0;  // every EmpezarPase (g_.pase_serie restarts with OlvidarEstado)
   uint64_t marcado_serie_ = ~uint64_t(0);
@@ -719,6 +743,25 @@ class RenderDk final : public DestinosNativos {
   uint64_t borrados_saltados_ = 0;
   // Pixel shader variants in use (report): early depth, glow natural or soft.
   uint64_t dibujos_z_temprana_ = 0, dibujos_resplandor_ = 0;
+  // Halo 3 draws its scenery twice: depth, stencil and normals, then the light with depth only tested but the same stencil
+  // value written again. MatchFirstPass finds the second drawing of the same mesh over the first: its stencil writes change
+  // nothing, so they can go, and a pixel shader that discards (leaves, grass) can test depth before it runs.
+  // By mesh, and by mesh and first texture (the one that cuts the leaves out): the value left and how many times.
+  struct FirstPassDraw {
+    uint32_t valor = 0;     // ref and write mask, as in RB_STENCILREFMASK
+    uint32_t dibujos = 0;   // first drawings not yet paired
+    bool distinto = false;  // drawn with more than one value
+  };
+  std::unordered_map<uint64_t, FirstPassDraw> first_pass_draws_;
+  struct DepthStencilUse {
+    uint32_t vuelta = 0;  // goes up when its depth is replaced: the first drawings before that no longer count
+    int64_t foreign = -1;   // the value of writes with no first drawing; -1: none, -2: more than one
+  };
+  std::unordered_map<uint64_t, DepthStencilUse> depth_stencil_use_;  // by depth target
+  uint64_t first_pass_frame_ = 0;
+  bool MatchFirstPass(const PeticionDibujo& p, uint64_t clave_z, bool can_discard);
+  uint64_t matched_early_z_draws_ = 0, report_matched_early_z_ = 0;
+  uint64_t match_no_first_ = 0, match_other_value_ = 0, match_foreign_stencil_ = 0;  // why not, since the start
   uint64_t dibujos_z_tardia_estencil_ = 0;  // only test depth and can discard, but write stencil: tested after the shader
   uint64_t dibujos_con_signo_ = 0, dibujos_sin_signo_ = 0;  // since the last report
 
@@ -913,7 +956,14 @@ class RenderDk final : public DestinosNativos {
     // 3 with the empty 1x1 textures, 4 writing only target 0 (nfsmw_dk_perfil_variantes).
     uint32_t repeticion;
   };
+  static constexpr uint32_t kCopyMark = 5;  // MarcaPerfil::repeticion of a copy on the 3D engine (Copiar3D)
   static constexpr uint32_t kMarcasPerfil = 4096;
+  // The same frame's exports run on the CPU, by vertex shader: what they cost, and how much of it wrote what was there
+  // already (particles that are over, say).
+  struct ExportProfile {
+    uint64_t dibujos = 0, puntos = 0, dwords = 0, iguales = 0, grupos = 0, quietos = 0, saltados = 0, ns = 0;
+  };
+  std::unordered_map<uint64_t, ExportProfile> export_profile_;
   std::vector<MarcaPerfil> perfil_marcas_;
   DkMemBlock perfil_bloque_ = nullptr;
   uint8_t* perfil_cpu_ = nullptr;
@@ -1025,9 +1075,26 @@ class RenderDk final : public DestinosNativos {
   uint32_t visor_bordes_ = 0;
   uint64_t visor_borde_ = 0;
   uint64_t visor_actual_ = 0, visor_siguiente_ = 0;
+  // Halo 3's small plants (PlantsInView): the runs of indices or vertices of the current draw that are in view, and how
+  // many indices a plant takes in each index buffer seen (0: not laid out plant by plant).
+  struct PlantIndices {
+    uint64_t firma = 0, fotograma = 0;
+    uint32_t cada = 0;
+  };
+  std::unordered_map<uint64_t, PlantIndices> plant_indices_;
+  std::vector<std::pair<uint32_t, uint32_t>> plant_runs_;
+  bool CullPlants(const PeticionDibujo& p, uint32_t cuenta, const uint8_t* indices, bool indices32, xenos::Endian orden);
+  uint64_t baked_boolean_draws_ = 0, report_baked_booleans_ = 0;
+  uint64_t plants_ = 0, plants_drawn_ = 0, plant_runs_total_ = 0;
+  uint64_t report_plants_ = 0, report_plants_drawn_ = 0, report_plant_runs_ = 0;
+  std::vector<uint8_t> patch_offscreen_;     // a byte a patch: out of view, left out
   std::vector<uint32_t> indices_parche_;  // the triangles of the current patch draw
   std::set<uint64_t> firmas_plano_;
   std::set<uint64_t> firmas_plano_texto_;
+  // With perfil_gpu_s: how many water patches each draw has and their factors, for patches that go missing.
+  void LogWaterPatches(const uint8_t* datos, uint32_t parches, xenos::Endian orden, uint32_t base, uint32_t removed_count);
+  std::map<uint32_t, std::pair<std::array<uint32_t, 3>, uint64_t>> patches_logged_;
+  uint32_t patch_log_lines_ = 0;
   std::set<uint64_t> firmas_parche_;  // the kinds of patch draw refused, already logged
   std::set<uint64_t> firmas_copia_, firmas_lectura_;  // the kinds of copy and of resolved texture read already logged
 

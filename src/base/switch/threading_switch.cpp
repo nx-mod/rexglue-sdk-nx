@@ -348,6 +348,15 @@ bool RexSwitchPinCurrentThreadToCore(int core) {
  * it is read on every loop iteration and counted each time it changes. There is no syscall to ask
  * it about another thread, so each thread has to look at itself.
  */
+bool RexSwitchKeepCurrentThreadOnCores(uint64_t mask, int preferred) {
+  u64 allowed = 0;
+  if (R_FAILED(svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || preferred < 0 ||
+      (mask & ~allowed) != 0 || ((mask >> preferred) & 1) == 0) {
+    return false;
+  }
+  return R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, preferred, static_cast<u32>(mask)));
+}
+
 int RexSwitchCurrentCore(void) { return int(svcGetCurrentProcessorNumber()); }
 
 }  // extern "C"

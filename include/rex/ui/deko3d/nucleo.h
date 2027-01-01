@@ -224,6 +224,7 @@ class Nucleo {
   DkGpuAddr ConsultasGpu() const { return consultas_gpu_; }
 
   EstadisticasNucleo TomarEstadisticas();
+  uint32_t CodeBytes() const { return codigo_usado_; }  // shader code loaded so far
 
   // Called by deko3d's command buffers when they run out of memory (dkCmdBufMaker::cbAddMem).
   void MasMemoriaDeComandos(DkCmdBuf cual, size_t minimo);

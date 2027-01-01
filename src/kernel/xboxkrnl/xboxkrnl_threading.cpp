@@ -363,7 +363,7 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, MappedU64 in
 u32 NtYieldExecution_entry() {
   KernelThread::CheckStop();
   KernelThread::WriteKernelTime();
-  rex::platform::MaybeYield();
+  KernelThread::YieldTurn();
   return X_STATUS_SUCCESS;
 }
 

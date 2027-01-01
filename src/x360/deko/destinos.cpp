@@ -327,6 +327,17 @@ void main() {
   color = v * copia.escala.x;
 }
 )";
+// The same when the values go across as they are, pixel by pixel: most of a frame's copies, a dozen of them full-screen.
+constexpr const char* kFsPlainCopy = R"(#version 460
+layout(binding = 0) uniform sampler2D origen;
+layout(std140, binding = 0) uniform Copia {
+  ivec4 desplazamiento;
+} copia;
+layout(location = 0) out vec4 color;
+void main() {
+  color = texelFetch(origen, ivec2(gl_FragCoord.xy) + copia.desplazamiento.xy, 0);
+}
+)";
 constexpr const char* kFsCopiaProfundidad = R"(#version 460
 layout(binding = 0) uniform sampler2D origen;
 layout(std140, binding = 0) uniform Copia {
@@ -865,11 +876,32 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
   dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
   dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
   const DkShader* shaders[2] = {&vs_salida_,
-                                z ? &fs_copia_profundidad_ : ms_origen ? &fs_copia_color_ms_ : &fs_copia_color_};
+                                z           ? &fs_copia_profundidad_
+                                : ms_origen ? &fs_copia_color_ms_
+                                : fs_plain_copy_valid_ && modo == kCopiaValor && muestras <= 1 && escala == 1.0f && relacion <= 0.0f
+                                    ? &fs_plain_copy_
+                                    : &fs_copia_color_};
   dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
   dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, ubo.gpu, 256);
   dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(ranura, 0));
+  const bool marcar = perfilando_ && perfil_marcas_.size() < kMarcasPerfil;
+  const DkGpuAddr marca = perfil_gpu_ + DkGpuAddr(perfil_marcas_.size()) * 32;
+  if (marcar) {
+    dkCmdBufReportCounter(cmd, DkCounter_Timestamp, marca);
+  }
   dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+  if (marcar) {
+    dkCmdBufReportCounter(cmd, DkCounter_Timestamp, marca + 16);
+    MarcaPerfil m{};
+    m.repeticion = kCopyMark;  // not one of the game's draws: listed on its own
+    m.ancho = origen.ancho, m.alto = origen.alto;
+    m.color = origen.edram_base;
+    m.tijera_ancho = ancho, m.tijera_alto = alto;
+    m.tex_ancho = destino.ancho, m.tex_alto = destino.alto, m.tex_formato = uint32_t(destino.formato);
+    m.texturas = muestras;
+    perfil_marcas_.push_back(m);
+    perfil_trabajo_ = trabajo_;
+  }
   ++copias_3d_;
   copia3d_pendiente_ = true;
   trabajo_3d_sin_barrera_ = true;  // for a copy engine transfer that comes next
@@ -1021,6 +1053,62 @@ bool RenderDk::BorradoRapidoD3D(const uint32_t* r, uint32_t cuenta) {
   ++borrados_rapidos_;
   rop_sin_barrera_ = true;
   OlvidarEstado();
+  return true;
+}
+
+// Halo 3 clears a colour buffer this way between its two drawings of the scenery, and binding the depth target that
+// shares its memory made deko3d drop the scene's ZCULL data just before the costly one. Left pending, the clear is done
+// if that depth target is ever bound, copied or swapped (BorrarProfundidad).
+bool RenderDk::DeferDepthClear(const uint32_t* r, uint32_t cuenta) {
+  const uint32_t d = r[uint32_t(rex::xenos::Register::RB_DEPTHCONTROL)];
+  const uint32_t estencil = r[uint32_t(rex::xenos::Register::RB_STENCILREFMASK)];
+  const uint32_t superficie = r[uint32_t(rex::xenos::Register::RB_SURFACE_INFO)];
+  // Depth and stencil both written everywhere (a deko3d clear does the two), one-sided, 1x.
+  static const bool aplazar = rex::x360::GetDekoSettings().borrado_z_aplazado.Get();
+  if (!aplazar || consulta_abierta_ || (d & 0x7FF) != 0x777 || ((d >> 14) & 0x7) != 2 || ((estencil >> 16) & 0xFF) != 0xFF ||
+      ((superficie >> 16) & 0x3) != 0 || cuenta != 3) {
+    return false;
+  }
+  // BorradoRapidoD3D has checked the fetch constant and its size: x, y, z and the colour, 7 floats a vertex.
+  const uint32_t w0 = r[kRegFetch], w1 = r[kRegFetch + 1];
+  const uint8_t* datos = memoria_.TranslatePhysical(w0 & ~0x3u);
+  float v[3][3];
+  for (uint32_t i = 0; i < 3; ++i) {
+    for (uint32_t c = 0; c < 3; ++c) {
+      uint32_t crudo;
+      std::memcpy(&crudo, datos + (i * 7 + c) * 4, 4);
+      crudo = xenos::GPUSwap(crudo, static_cast<xenos::Endian>(w1 & 0x3));
+      std::memcpy(&v[i][c], &crudo, 4);
+    }
+  }
+  const float z = v[0][2];
+  if (!std::isfinite(z) || v[1][2] != z || v[2][2] != z) {
+    return false;
+  }
+  const uint32_t info = r[uint32_t(rex::xenos::Register::RB_DEPTH_INFO)];
+  const uint32_t pitch = superficie & 0x3FFF;
+  ImagenDk* profundidad = DestinoProfundidad(info & 0xFFF, (info >> 16) & 0x1, pitch);
+  if (!profundidad) {
+    return false;
+  }
+  const float x0 = std::min({v[0][0], v[1][0], v[2][0]}), x1 = std::max({v[0][0], v[1][0], v[2][0]});
+  const float y0 = std::min({v[0][1], v[1][1], v[2][1]}), y1 = std::max({v[0][1], v[1][1], v[2][1]});
+  const uint32_t alto = Escalar(uint32_t(std::max(0.0f, y1 + 0.5f)), profundidad->octavos);
+  if (!(x0 <= 0.5f && y0 <= 0.5f && x1 + 80.0f >= float(pitch)) || !alto || alto < profundidad->alto_usado) {
+    return false;
+  }
+  SombraMinimoAntesDeBorrar(*profundidad);
+  profundidad->contenido_invalido = false;
+  profundidad->alto_usado = std::min(alto, profundidad->alto);
+  profundidad->borrado_z = std::clamp(z, 0.0f, 1.0f);
+  profundidad->borrado_estencil = uint8_t(estencil & 0xFF);
+  profundidad->borrado_pendiente = true;
+  borrado_previo_.erase(profundidad->serie);
+  DepthStencilUse& de_z = depth_stencil_use_[(uint64_t(1) << 62) | (uint64_t(info & 0xFFF) << 24) | (uint64_t((info >> 16) & 0x1) << 16) | pitch];
+  ++de_z.vuelta;
+  de_z.foreign = -1;
+  g_.pase_valido = false;  // if it is the one bound, the next draw binds it again, which does the clear
+  ++drawn_depth_clears_;
   return true;
 }
 
@@ -1216,6 +1304,7 @@ void RenderDk::RestaurarEstencil(const ImagenDk& color, ImagenDk& profundidad, c
   if (!vs_salida_valido_ || !fs_estencil_valido_ || !rect.width || !rect.height) {
     return;
   }
+  first_pass_draws_.clear();  // the stencil is no longer what the draws left
   const bool escalado = color.octavos != 8;  // the tiles' halves are another width there
   if (color.octavos != profundidad.octavos || (escalado && !fs_estencil_escalado_valido_[color.octavos])) {
     return;
@@ -1571,6 +1660,29 @@ void RenderDk::LlevarContenido(ImagenDk& origen, ImagenDk& destino, uint32_t for
   }
   HacerBorradoPendiente(origen);
   const uint32_t ancho = std::min(origen.ancho, destino.ancho);
+  // What the next draw paints over anyway stays behind: only the strips below it and to its right go across. Halo 3
+  // changes 0x4C0 three times a frame, each time to clear it or to paint the final picture on it.
+  const uint32_t covered_x = std::min(ancho, Escalar(covered_width_, origen.octavos));
+  const uint32_t covered_y = std::min(alto, Escalar(covered_height_, origen.octavos));
+  if (covered_x && covered_y) {
+    destino.borrado_pendiente = false;  // older than the strips
+    const bool abajo = covered_y >= alto || Copiar3D(origen, 0, covered_y, ancho, alto - covered_y, destino, 0, covered_y, modo, 1.0f);
+    const bool derecha =
+        covered_x >= ancho || Copiar3D(origen, covered_x, 0, ancho - covered_x, covered_y, destino, covered_x, 0, modo, 1.0f);
+    if (abajo && derecha) {
+      destino.contenido_invalido = false;
+      destino.formato_dibujo = modo == kCopia8888A7e3 ? uint8_t(formato_destino) : origen.formato_dibujo;
+      destino.alto_usado = std::max(destino.alto_usado, alto);
+      ++contenidos_llevados_;
+      static uint32_t anotados = 0;
+      if (anotados < 6) {
+        ++anotados;
+        REXLOG_CAT_INFO(rex::log::deko, "[deko3d] contents of {:03X} carried without the covered part: {}x{} of {}x{}", origen.edram_base,
+                        covered_x, covered_y, ancho, alto);
+      }
+      return;
+    }
+  }
   if (Copiar3D(origen, 0, 0, ancho, alto, destino, 0, 0, modo, 1.0f)) {
     destino.formato_dibujo = modo == kCopia8888A7e3 ? uint8_t(formato_destino) : origen.formato_dibujo;
     destino.alto_usado = std::max(destino.alto_usado, alto);
@@ -1698,7 +1810,12 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
   const uint32_t flags =
       profundidad ? DkImageFlags_UsageRender |
                         (rex::x360::GetDekoSettings().compresion_profundidad.Get() ? DkImageFlags_HwCompression : 0u)
-                  : DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+                  : DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine |
+                        // The frame-sized ones, written and read many times a frame, compressed as the targets they come
+                        // from. Not the small ones, which the copy engine reads (read-backs, a cubemap's faces).
+                        (rex::x360::GetDekoSettings().compresion_color.Get() && uint64_t(ancho) * alto > 256 * 256
+                             ? DkImageFlags_HwCompression
+                             : 0u);
   if (!CrearImagen(r.imagen, DkImageType_2D, formato_host, ancho, alto, 1, 1, flags, "textura resuelta")) {
     Rechazar(10, "no se pudo crear una textura resuelta");
     return nullptr;
@@ -1734,8 +1851,26 @@ const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion) {
   return &it->second.imagen;
 }
 
+uint32_t RenderDk::ResolvedWidth(uint32_t base, uint32_t height, uint32_t pitch, uint32_t resolved) const {
+  if (resolved >= pitch || resolved + 32 <= pitch) {
+    return pitch;
+  }
+  const auto it = sampled_widths_.find(uint64_t(height) << 32 | base);
+  return it != sampled_widths_.end() && ((it->second + 31) & ~31u) == pitch ? it->second : resolved;
+}
+
 const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion, uint32_t ancho, uint32_t alto) {
   const ImagenDk* actual = TexturaResuelta(direccion);
+  if (actual && actual->alto_juego == alto && actual->ancho_juego != ancho &&
+      ((actual->ancho_juego + 31) ^ (ancho + 31)) < 32) {
+    // The same pitch and another width: the next resolve makes it this wide (ResolvedWidth).
+    uint32_t& width = sampled_widths_[uint64_t(alto) << 32 | direccion];
+    if (width != ancho) {
+      width = ancho;
+      REXLOG_CAT_INFO(rex::log::deko, "[deko3d] resolved texture {:08X}: {} wide, not {} (height {})", direccion, ancho,
+                      actual->ancho_juego, alto);
+    }
+  }
   if (resueltas_otras_.empty() || (actual && actual->ancho_juego == ancho && actual->alto_juego == alto)) {
     return actual;
   }
@@ -1942,8 +2077,11 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
       // nfsmw_resolucion_interna = escena_960x540 the 240-wide bloom lived in a 256-wide texture and the bloom,
       // shadows and reflections came out shifted to the left). At 1280x720 every resolved width is a multiple of 32.
       const uint32_t ancho_resolve = uint32_t(x1 - x0);
+      // That width is still a multiple of 8, the block the Xenos resolves: the 18x10 steps of Halo 3's bloom were 24 wide,
+      // and their last 6 columns, never drawn, showed as patches of light at the right of the screen. The width the
+      // draws sample it with is the real one, once known.
       const uint32_t ancho_textura =
-          x0 == 0 && ancho_resolve < pitch_destino && ancho_resolve + 32 > pitch_destino ? ancho_resolve : pitch_destino;
+          x0 == 0 ? ResolvedWidth(base_resuelta, alto_destino, pitch_destino, ancho_resolve) : pitch_destino;
       uint32_t filas_banda = 0;
       if (bytes_log2 == 2 &&
           (resuelta = BandaDe(base_resuelta, ancho_textura, alto_destino, pitch_destino, false, filas_banda, octavos))) {
@@ -1971,8 +2109,14 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
       const uint32_t alto = std::min(pedido_alto, cabe_alto);
       // A scene larger than its resolved texture (an internal resolution above the front buffer's) is shrunk with
       // a linear blit, as the Vulkan path does; otherwise it is copied texel for texel.
+      // The Xenos resolves blocks of 8x8 pixels, so a small texture is asked for with up to 7 rows or columns more than it
+      // has: that is not a larger scene. Halo 3's 1x1 brightness measurement (8 rows asked for) was shrunk to the row in
+      // the middle, which its draw never wrote: the game read no brightness, never opened its exposure and the levels
+      // were dark. The 18x10 steps of its bloom were squeezed into their first 6 rows.
+      const auto whole_blocks = [&](uint32_t n) { return (n + octavos - 1) / octavos * octavos; };  // 8 guest pixels
       const bool encoger = cabe_ancho && cabe_alto &&
-                           (pedido_ancho * 4 >= cabe_ancho * 5 || pedido_alto * 4 >= cabe_alto * 5);
+                           ((pedido_ancho * 4 >= cabe_ancho * 5 && pedido_ancho > whole_blocks(cabe_ancho)) ||
+                            (pedido_alto * 4 >= cabe_alto * 5 && pedido_alto > whole_blocks(cabe_alto)));
       // nfsmw_nativo_frontal_perezoso: the whole scene to the front buffer of the last Swap, not read back.
       const int32_t maximo_lectura = rex::x360::GetDekoSettings().leer_resueltas_texels.Get();
       const bool se_lee = maximo_lectura > 0 && octavos == 8 && uint64_t(ancho) * alto <= uint64_t(maximo_lectura);
@@ -2142,6 +2286,7 @@ void RenderDk::BorrarProfundidad(const RegistrosCopia& reg, uint32_t pitch) {
   ++borrados_profundidad_;
   profundidad->borrado_z = float(reg.rb_depth_clear >> 8) / 16777215.0f;
   profundidad->borrado_estencil = uint8_t(reg.rb_depth_clear & 0xFF);
+  first_pass_draws_.clear();
   profundidad->borrado_pendiente = true;
   static const bool aplazar = rex::x360::GetDekoSettings().borrado_z_aplazado.Get();
   if (aplazar) {
@@ -2341,8 +2486,9 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
   const uint32_t formato_textura = ((info >> 16) & 0x1) ? 23 : 22;  // k_24_8_FLOAT : k_24_8
   // Its width as for color (the pitch is padded to 32 texels; see Copiar).
   const uint32_t ancho_resolve = uint32_t(x1 - x0);
+  // Halo 3 resolves only the part of its 512-wide shadow map it drew, 488 to 512 columns: the texture is 512 all the same.
   const uint32_t ancho_textura =
-      x0 == 0 && ancho_resolve < pitch_destino && ancho_resolve + 32 > pitch_destino ? ancho_resolve : pitch_destino;
+      x0 == 0 ? ResolvedWidth(base, alto_destino, pitch_destino, ancho_resolve) : pitch_destino;
   uint32_t base_textura = base, filas_banda = 0;
   Resuelta* resuelta = BandaDe(base_textura, ancho_textura, alto_destino, pitch_destino, true, filas_banda, octavos);
   if (resuelta) {
@@ -2643,6 +2789,9 @@ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, i
       (imagen.formato != DkImageFormat_RGBA8_Unorm && !flotante)) {
     return;
   }
+  if (flotante && alto == 1) {
+    last_exposure_ = drawn_exposure_;
+  }
   const uint32_t bytes_texel = flotante ? 8 : 4;
   LecturasRanura& l = lecturas_[trabajo_ % kRanuras];
   const uint32_t bytes = ancho * alto * bytes_texel;
@@ -2739,13 +2888,13 @@ void RenderDk::EscribirLecturas(uint32_t ranura) {
           if (intercambio) {
             std::swap(h[0], h[2]);
           }
-          // Halo 3's exposure: the 1-row float resolves its CPU reads back. Its first texel now and then.
-          if (p.alto_destino == 1 && i == 0 && fotograma_ >= siguiente_aviso_exposicion_ &&
-              rex::x360::GetDekoSettings().anotar_planos.Get()) {
+          // Halo 3's exposure: the 1-row float resolves its CPU reads back hold log2 of the scene's brightness, the same in
+          // the four channels. The first texel now and then.
+          if (p.alto_destino == 1 && i == 0 && fotograma_ >= siguiente_aviso_exposicion_) {
             siguiente_aviso_exposicion_ = fotograma_ + 300;
-            std::fprintf(stderr, "[exposicion] f%llu %08X %ux%u: %g %g %g %g\n",
-                         static_cast<unsigned long long>(fotograma_), p.base, p.ancho, p.alto, MedioAFlotante(h[0]),
-                         MedioAFlotante(h[1]), MedioAFlotante(h[2]), MedioAFlotante(h[3]));
+            REXLOG_CAT_INFO(rex::log::deko, "[deko3d] measured brightness: log2 {:.2f} ({:.2f} {:.2f} {:.2f}), exposure {:.3f}, frame {}",
+                            MedioAFlotante(h[0]), MedioAFlotante(h[1]), MedioAFlotante(h[2]), MedioAFlotante(h[3]),
+                            last_exposure_, fotograma_);
           }
           const uint32_t w[2] = {xenos::GPUSwap(uint32_t(h[0]) | (uint32_t(h[1]) << 16), orden),
                                  xenos::GPUSwap(uint32_t(h[2]) | (uint32_t(h[3]) << 16), orden)};
@@ -2873,6 +3022,8 @@ bool RenderDk::CrearShadersSalida() {
       REXLOG_CAT_WARN(rex::log::deko, "[deko3d] sin resolve desde la companera 4x ({}): se desempaqueta antes", ms.log);
     }
   }
+  const deko::Compilador::Resultado igual = compilador_.Compilar(false, kFsPlainCopy);
+  fs_plain_copy_valid_ = igual.ok && nucleo_.CargarShader(fs_plain_copy_, igual.dksh, "plain color copy");
   const deko::Compilador::Resultado z = compilador_.Compilar(false, kFsCopiaProfundidad);
   fs_copia_profundidad_valido_ = z.ok && nucleo_.CargarShader(fs_copia_profundidad_, z.dksh, "copia de profundidad");
   if (!fs_copia_color_valido_ || !fs_copia_profundidad_valido_) {
@@ -3529,6 +3680,7 @@ bool RenderDk::ExportarEnCpu(const PeticionDibujo& p, uint32_t primero, uint32_t
   }
   const ProgramaExport& programa = *it->second;
   const uint32_t* r = p.registros;
+  PrefetchExport(programa, r);
   const uint8_t* memoria = memoria_.TranslatePhysical(0);
   // A slot with no texture (Halo 3 leaves the particle update's empty when no particle needs it) or with one not read
   // here gives zeros, as the GPU's empty texture. The draw is never left to the GPU for it: its exports would arrive
@@ -3567,7 +3719,19 @@ bool RenderDk::ExportarEnCpu(const PeticionDibujo& p, uint32_t primero, uint32_t
   e.memoria = memoria_.TranslatePhysical(0);
   e.bytes_memoria = kMemoriaFisica;
   e.textura = [&](uint32_t s, float u, float v, float* rgba) { MuestrearTexturaCpu(texturas[s], u, v, rgba); };
+  e.contar = perfilando_;
   EjecutarExport(programa, e, primero, cuenta, std::span(flujos.data(), n_flujos));
+  if (perfilando_) {
+    ExportProfile& x = export_profile_[InfoDe(*p.vs).huella];
+    ++x.dibujos;
+    x.puntos += cuenta;
+    x.dwords += e.dwords;
+    x.iguales += e.iguales;
+    x.grupos += e.grupos;
+    x.quietos += e.quietos;
+    x.saltados += e.saltados;
+    x.ns += deko::AhoraNs() - inicio_ns;
+  }
   pinta = e.pinta;
   export_escritos_ += e.dwords;
   export_fuera_ += e.fuera;
@@ -3981,6 +4145,11 @@ void RenderDk::InformePeriodico() {
     informe_saltados_ = borrados_saltados_;
     informe_z_temprana_ = dibujos_z_temprana_;
     informe_z_tardia_estencil_ = dibujos_z_tardia_estencil_;
+    report_matched_early_z_ = matched_early_z_draws_;
+    report_baked_booleans_ = baked_boolean_draws_;
+    report_plants_ = plants_;
+    report_plants_drawn_ = plants_drawn_;
+    report_plant_runs_ = plant_runs_total_;
     informe_categorias_ = gpu_categorias_ns_;
     informe_sub_borrados_ = gpu_sub_borrados_ns_;
     informe_export_dibujos_ = export_dibujos_;
@@ -4049,13 +4218,22 @@ void RenderDk::InformePeriodico() {
   X360_INFORME(
       "[deko3d] por fotograma: GPU sombras {:.2f} ms, escena {:.2f}, reflejo {:.2f}, 320 {:.2f}, menores {:.2f}, copias "
       "{:.2f}, borrados {:.2f}, resto {:.2f}, escena sin profundidad {:.2f}, GPU parada entre trabajos {:.2f}; el anillo "
-      "espero a la GPU {:.2f} ms; borrados saltados {:.1f}; dibujos con Z temprana {:.0f}, tardia por escribir estencil {:.0f}",
+      "espero a la GPU {:.2f} ms; borrados saltados {:.1f}; dibujos con Z temprana {:.0f}, tardia por escribir estencil {:.0f}, "
+      "early Z with the stencil already written {:.0f} (totals: no first draw {}, other value {}, foreign stencil {}); drawn depth clears deferred, total {}",
       ms(kGpuSombras), ms(kGpuEscena), ms(kGpuReflejo), ms(kGpu320), ms(kGpuMenores), ms(kGpuCopias), ms(kGpuBorrados),
       ms(kGpuOtros), ms(kGpuEscenaSinProfundidad), ms(kGpuHuecoEntreTrabajos),
       double(nucleo_.NsEsperandoValla() - informe_espera_ns_) / 1e6 / fotogramas,
       double(borrados_saltados_ - informe_saltados_) / fotogramas,
       double(dibujos_z_temprana_ - informe_z_temprana_) / fotogramas,
-      double(dibujos_z_tardia_estencil_ - informe_z_tardia_estencil_) / fotogramas);
+      double(dibujos_z_tardia_estencil_ - informe_z_tardia_estencil_) / fotogramas,
+      double(matched_early_z_draws_ - report_matched_early_z_) / fotogramas, match_no_first_, match_other_value_, match_foreign_stencil_,
+      drawn_depth_clears_);
+  X360_INFORME("[deko3d] baked booleans: {:.0f} draws per frame, shader code {:.1f} MB",
+               double(baked_boolean_draws_ - report_baked_booleans_) / fotogramas,
+               double(nucleo_.CodeBytes()) / 1048576.0);
+  X360_INFORME("[deko3d] plants per frame: {:.0f}, drawn {:.0f} in {:.0f} runs", double(plants_ - report_plants_) / fotogramas,
+               double(plants_drawn_ - report_plants_drawn_) / fotogramas,
+               double(plant_runs_total_ - report_plant_runs_) / fotogramas);
   X360_INFORME("[deko3d] por fotograma, GPU parada: antes de la copia a la pantalla {:.2f} ms, la copia {:.2f}, "
                "despues {:.2f}",
                double(hueco_ns_[0]) / 1e6 / fotogramas, double(hueco_ns_[1]) / 1e6 / fotogramas,
@@ -4319,7 +4497,8 @@ void RenderDk::InformeDelPerfil() {
     const MarcaPerfil& m = perfil_marcas_[i];
     const auto it = datos_shaders_.find(m.ps);
     std::string pruebas;
-    for (size_t j = i + 1; j < perfil_marcas_.size() && perfil_marcas_[j].repeticion; ++j) {
+    for (size_t j = i + 1; j < perfil_marcas_.size() && perfil_marcas_[j].repeticion && perfil_marcas_[j].repeticion != kCopyMark;
+         ++j) {
       pruebas += std::format("; {} {:.2f} ms", kVeces[std::min<uint32_t>(perfil_marcas_[j].repeticion, 4)], ms_de(j));
     }
     REXLOG_CAT_INFO(rex::log::deko, "[deko3d] perfil GPU: dibujo {} ({:.2f} ms): PS {:016X} (n{}), pase {} {}x{}, viewport {:.0f}x{:.0f}, "
@@ -4345,6 +4524,26 @@ void RenderDk::InformeDelPerfil() {
                   d.scratch);
     }
   };
+  double copias = 0;
+  for (size_t i = 0; i < perfil_marcas_.size(); ++i) {
+    const MarcaPerfil& m = perfil_marcas_[i];
+    if (m.repeticion != kCopyMark) {
+      continue;
+    }
+    const double ms = ms_de(i);
+    copias += ms;
+    if (ms >= 0.05) {
+      REXLOG_CAT_INFO(rex::log::deko, "[deko3d] GPU profile: copy {} ({:.2f} ms): {:03X} {}x{} -> {}x{} format {}, {}x{} pixels, {} samples",
+                      i, ms, m.color, m.ancho, m.alto, m.tex_ancho, m.tex_alto, m.tex_formato, m.tijera_ancho, m.tijera_alto,
+                      m.texturas);
+    }
+  }
+  REXLOG_CAT_INFO(rex::log::deko, "[deko3d] GPU profile: copies on the 3D engine, {:.2f} ms total", copias);
+  for (const auto& [huella, x] : export_profile_) {
+    REXLOG_CAT_INFO(rex::log::deko, "[deko3d] export profile: VS {:016X}: {} draws, {} points, {:.2f} ms; {} dwords, {} unchanged; {} groups, {} with "
+                    "no change, {} not run", huella, x.dibujos, x.puntos, x.ns / 1e6, x.dwords, x.iguales, x.grupos, x.quietos, x.saltados);
+  }
+  export_profile_.clear();
   shaders(por_ps, "PS", 15);
   shaders(por_vs, "VS", 6);
 }

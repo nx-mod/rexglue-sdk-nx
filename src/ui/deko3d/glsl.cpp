@@ -447,7 +447,8 @@ static std::string ConAtributos(std::string_view texto, const std::vector<Lectur
   return s;
 }
 
-GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especializacion, uint64_t firmadas) {
+GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especializacion, uint64_t firmadas,
+                         const uint32_t* signos) {
   GlslDeko r;
   r.vertices = vertices;
   // Each `layout(` declaration: its qualifiers, then what follows up to the end of the line.
@@ -543,6 +544,16 @@ GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especia
     if (const size_t f = r.glsl.find(kFuncion); f != std::string::npos) {
       // The slot is a constant in every call: the front end drops the rest of the function for the others.
       const uint32_t con_signo = uint32_t(firmadas), escaladas = uint32_t(firmadas >> 32);
+      constexpr std::string_view kPalabra = "uint w = NFSMW_COMPARTIDA_UINT(512 + (s & 31) * 4);";
+      if (const size_t w = signos && con_signo ? r.glsl.find(kPalabra, f) : std::string::npos; w != std::string::npos) {
+        std::string fixed_words = "uint w = ";
+        for (uint32_t i = 0; i < 32; ++i) {
+          if ((con_signo >> i) & 0x1) {
+            fixed_words += "(s & 31) == " + std::to_string(i) + " ? " + std::to_string(signos[i] & kSignBits) + "u : ";
+          }
+        }
+        r.glsl.replace(w, kPalabra.size(), fixed_words + "0u;");
+      }
       r.glsl.insert(f + kFuncion.size(), con_signo ? " if (((" + std::to_string(con_signo) +
                                                          "u >> uint(s & 31)) & 1u) == 0u) return v;"
                                                    : std::string(" return v;"));

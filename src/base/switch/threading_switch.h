@@ -170,6 +170,15 @@ bool RexSwitchSetCurrentThreadCore(int core);
  */
 bool RexSwitchPinCurrentThreadToCore(int core);
 
+/*
+ * Keeps the calling thread on the cores of `mask` (bit 0 = core 0), preferring `preferred`, one of them. Returns whether
+ * it was accepted; false, with nothing changed, if a core is not this process's.
+ *
+ * Horizon leaves a ready thread in its core's queue while another core runs less urgent ones: it only moves threads to a
+ * core that has nothing to run. Threads that must not wait for each other need different cores.
+ */
+bool RexSwitchKeepCurrentThreadOnCores(uint64_t mask, int preferred);
+
 /* Which core the calling thread is running on right now. It can only be asked about oneself. */
 int RexSwitchCurrentCore(void);
 

@@ -444,6 +444,14 @@ void TitleState::EnableGPUReadPointerWriteBack(u32 address, u32 block_size_log2)
   }
 }
 
+BackgroundReader& TitleState::GetBackgroundReader() {
+  std::lock_guard lock(background_reader_mutex_);
+  if (!background_reader_) {
+    background_reader_ = std::make_unique<BackgroundReader>(owner_);
+  }
+  return *background_reader_;
+}
+
 void TitleState::DetachSystems() {
   if (graphics_attached_) {
     rex::ppc::DetachMMIO(rex::ppc::MMIOBlock::kGPU, this);
@@ -481,6 +489,10 @@ void TitleState::Shutdown() {
     return;
   }
   StopThreads();
+  {
+    std::lock_guard lock(background_reader_mutex_);
+    background_reader_.reset();
+  }
   const std::vector<ITitleEvents*> title_events = std::move(title_events_);
   title_events_.clear();
   const TitleUnloadReason reason = unload_reason_;

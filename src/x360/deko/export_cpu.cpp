@@ -115,6 +115,7 @@ struct alignas(16) Micro {
   uint16_t d = kRanuraNada, s[4] = {kRanuraCero, kRanuraCero, kRanuraCero, kRanuraCero};
   uint16_t cuantas = 1;  // this one and the ones after it of the same operation: one jump for all of them
 };
+constexpr int kCompiledFormat = 2;  // of what export_compilador.cpp writes: raised when a file made before no longer fits
 struct ConstanteUsada {
   uint8_t indice, comp;
   bool absoluta, negada;
@@ -184,17 +185,30 @@ struct ProgramaExport {
   std::vector<Micro> micro;
   std::vector<ConstanteUsada> constantes;  // the float constants read by number, from kRanuraConstantes on
   std::array<std::vector<std::pair<uint16_t, uint16_t>>, 4> sitios;  // their slots and registers: 1 absolute, 2 negated
+  std::vector<uint16_t> spread;  // the constants a compiled program also wants in every lane: see Maquina::constants
   uint32_t texturas = 0;
   std::array<uint32_t, 3> vertices{};
   uint32_t registros = 1;
   uint64_t huella = 0;      // of its operations
   int32_t compilado = -1;  // its place among the compiled ones
+  bool ages = false;   // Halo 3's particle step: see IdleState
+  // Of a compiled program: which of its functions ran lately (a bit each), and the memory they and its tables take.
+  // Only the thread that runs the draws touches it.
+  struct Footprint {
+    std::vector<uint64_t> used;
+    std::vector<std::pair<const uint8_t*, uint32_t>> lines;  // from a cache line, how many
+    uint32_t draws = 0;
+  };
+  mutable Footprint footprint;
 };
 
 // del_disco: the vertex fetches have no format yet (the title fills them in); any will do to know the operations.
 std::shared_ptr<const ProgramaExport> CompilarExport(std::span<const uint32_t> mc, const char*& motivo, bool del_disco);
 
 namespace {
+// Halo 3's particle step, by its microcode: every frame it goes over the whole pool, 32 dwords a particle, adds to the age
+// and the position of those with life left (dword 4 above 0) and writes all of them back where they were.
+constexpr uint64_t kParticleStep = 0x6A7D5E46BA03F4F9ull;
 void Bajar(ProgramaExport& p);
 uint64_t Huella(const ProgramaExport& p);
 int32_t Compilado(uint64_t huella);  // its place among the compiled ones, or -1
@@ -482,6 +496,7 @@ std::shared_ptr<const ProgramaExport> CompilarExport(std::span<const uint32_t> m
   Bajar(*p);
   p->huella = Huella(*p);
   p->compilado = Compilado(p->huella);
+  p->ages = XXH3_64bits(mc.data(), mc.size_bytes()) == kParticleStep;
   return p;
 }
 
@@ -805,6 +820,11 @@ struct Bajador {
         if (p.micro[n].op == p.micro[n - 1].op) p.micro[n - 1].cuantas = uint16_t(p.micro[n].cuantas + 1);
       }
     }
+    for (const Micro& m : p.micro) {  // the operations on all the lanes together read v (export_compilador.cpp, Aparte)
+      if ((m.op == Op::kDireccionRedondeo || m.op == Op::kDireccionSuelo) && m.s[0] >= kRanuraConstantes) {
+        p.spread.push_back(m.s[0]);
+      }
+    }
     for (size_t n = 0; n < p.constantes.size(); ++n) {
       const ConstanteUsada& c = p.constantes[n];
       p.sitios[(c.absoluta ? 1 : 0) | (c.negada ? 2 : 0)].push_back(
@@ -840,6 +860,49 @@ struct SinDenormalesEnLaCpu {
   ~SinDenormalesEnLaCpu() { asm volatile("msr fpcr, %0" ::"r"(antes)); }
 };
 
+// The pool, when the particle step is set up as the game does: it reads and writes the same buffer, in the same order.
+struct IdleState {
+  const uint8_t* datos = nullptr;
+  uint32_t particulas = 0;
+
+  IdleState(const ProgramaExport& programa, const EntornoExport& e) {
+    if (!programa.ages) return;
+    const uint32_t* c = e.registros + kRegConstantesVs;
+    const auto f = [c](uint32_t n, uint32_t k) { return std::bit_cast<float>(c[n * 4 + k]); };
+    const uint32_t d0 = e.registros[kRegFetch + 95 * 2], d1 = e.registros[kRegFetch + 95 * 2 + 1];
+    const uint32_t* flujo = c + 130 * 4;  // base in dwords, first element, format, elements
+    const uint32_t base = d0 & 0x1FFFFFFC;
+    if ((d0 & 3) != uint32_t(xe::FetchConstantType::kVertex) || (d1 & 3) != 2 ||
+        flujo[0] != (0x40000000u | base >> 2) || flujo[1] != 0x4B000000u || (flujo[2] & 0x83F07) != (38u << 8 | 2) ||
+        f(254, 0) != 0.0f || f(254, 1) != 1.0f || f(254, 3) != 8.0f || f(255, 0) != 1.0f || f(255, 1) != 2.0f ||
+        f(255, 2) != 5.0f || f(255, 3) != 3.0f) {
+      return;
+    }
+    datos = e.memoria + base;
+    particulas = std::min((d1 >> 2) & 0xFFFFFF, (e.bytes_memoria - std::min(base, e.bytes_memoria)) >> 2) / 32;
+  }
+  // None of these has life left, their spare dword is 0 already, and the rest are numbers that go through the step's
+  // registers unchanged (not denormals, infinities or NaN): it would write back what is there.
+  bool Quietas(uint32_t primera, uint32_t cuantas) const {
+    if (!datos || uint64_t(primera) + cuantas > particulas) return false;
+    for (uint32_t i = primera; i < primera + cuantas; ++i) {
+      const uint8_t* p = datos + size_t(i) * 128;
+      uint32_t vida, hueco;
+      std::memcpy(&vida, p + 16, 4);
+      std::memcpy(&hueco, p + 60, 4);
+      if (hueco || std::bit_cast<float>(__builtin_bswap32(vida)) > 0.0f) return false;
+      uint32x4_t raros = vdupq_n_u32(0);
+      for (const uint32_t en : {0u, 16u, 32u, 48u, 80u}) {  // what the step writes
+        const uint32x4_t x = vshlq_n_u32(vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + en))), 1);  // without the sign
+        const uint32x4_t normal = vcltq_u32(vsubq_u32(x, vdupq_n_u32(0x01000000)), vdupq_n_u32(0xFE000000));
+        raros = vorrq_u32(raros, vbicq_u32(vtstq_u32(x, x), normal));
+      }
+      if (vmaxvq_u32(raros)) return false;
+    }
+    return true;
+  }
+};
+
 namespace carriles4 {
 constexpr uint32_t N = 4;
 #include "export_cpu_carriles.inc"
@@ -848,14 +911,31 @@ namespace carriles8 {
 constexpr uint32_t N = 8;
 #include "export_cpu_carriles.inc"
 }
+#ifdef REX_X360_EXPORT_COMPILADOS
+// A few slots of one quarter, for the compiled runs: the compiler keeps them in registers.
+namespace carriles4 {
+template <uint32_t kCuantas>
+struct Cuarto {
+  struct Ranuras {
+    V s[kCuantas], pred;
+    V& operator[](uint32_t i) { return i == kRanuraPred ? pred : s[i]; }
+  } v;
+  I m;
+};
+}
+#define REX_EXPORT_RUN(which) [[gnu::section(".text.export_run." which)]] static
+#endif
+// The compiled programs run here whatever their points are: this width has the only copy of them.
+#define REX_EXPORT_COMPILED_WIDTH
 namespace carriles16 {
 constexpr uint32_t N = 16;
 #include "export_cpu_carriles.inc"
 }
+#undef REX_EXPORT_COMPILED_WIDTH
 
 int32_t Compilado([[maybe_unused]] uint64_t huella) {
 #ifdef REX_X360_EXPORT_COMPILADOS
-  const auto& todas = carriles4::kHuellasCompiladas;
+  const auto& todas = carriles16::kHuellasCompiladas;
   const auto es = std::find(std::begin(todas), std::end(todas), huella);
   if (es != std::end(todas)) return int32_t(es - std::begin(todas));
 #endif
@@ -864,12 +944,27 @@ int32_t Compilado([[maybe_unused]] uint64_t huella) {
 
 }  // namespace
 
+void PrefetchExport(const ProgramaExport& programa, const uint32_t* registros) {
+  if (programa.compilado < 0) return;
+  // Loads, not prefetch instructions: a CPU may drop those when many are waiting, and then the code comes from memory a
+  // line at a time. The loads wait together, several at once.
+  uint32_t sum = 0;
+  const auto touch = [&sum](const void* from, uint32_t lines) {
+    for (uint32_t n = 0; n < lines; ++n) sum += *reinterpret_cast<const volatile uint32_t*>(static_cast<const uint8_t*>(from) + n * 64);
+  };
+  for (const auto& [from, lines] : programa.footprint.lines) touch(from, lines);
+  touch(registros + kRegConstantesVs, 64);  // the 256 float constants: most of them are read
+  asm volatile("" ::"r"(sum));
+}
+
 // Most draws are of a few points: no wider than they need.
 void EjecutarExport(const ProgramaExport& programa, EntornoExport& entorno, uint32_t primero, uint32_t cuenta,
                     std::span<const std::pair<uint32_t, uint32_t>> flujos) {
   const SinDenormalesEnLaCpu modo;
-  (cuenta <= 4 ? carriles4::Ejecuta : cuenta <= 8 ? carriles8::Ejecuta : carriles16::Ejecuta)(programa, entorno, primero,
-                                                                                              cuenta, flujos);
+  (programa.compilado >= 0 ? carriles16::Ejecuta
+   : cuenta <= 4           ? carriles4::Ejecuta
+   : cuenta <= 8           ? carriles8::Ejecuta
+                           : carriles16::Ejecuta)(programa, entorno, primero, cuenta, flujos);
 }
 #else
 int32_t Compilado(uint64_t) { return -1; }

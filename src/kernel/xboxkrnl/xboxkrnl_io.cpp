@@ -148,6 +148,23 @@ static bool IsOnSTFSDevice(const filesystem::IFileSystem& file_system,
   return false;
 }
 
+/**
+ * True when a read can end after the call returns: the file is open for asynchronous IO and the title
+ * has a status block to poll. Reads that end in an APC or a completion port stay on the calling thread.
+ *
+ * @param file The file the request was made on.
+ * @param has_status_block True when the title passed a status block.
+ * @param apc_routine The APC routine of the request, or 0.
+ * @return True when the background reader can serve the read.
+ */
+static bool CanReadInBackground(FileObject& file, bool has_status_block, u32 apc_routine) {
+  if (file.is_synchronous || file.is_stfs || !has_status_block || (apc_routine & ~3u) != 0) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(file.completion_port_lock);
+  return file.completion_ports.empty();
+}
+
 static bool QueueCompletionAPC(u32 apc_routine, u32 apc_context, u32 io_status_block) {
   const u32 routine = apc_routine & ~3u;
   if (!routine) {
@@ -304,6 +321,27 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, MappedVoid apc_routine_p
     result = X_STATUS_INVALID_HANDLE;
   } else if (!GrantsAccess(*file, filesystem::Access::kReadData)) {
     result = X_STATUS_ACCESS_DENIED;
+  }
+
+  if (XSUCCEEDED(result) && byte_offset_ptr && buffer_length &&
+      CanReadInBackground(*file, static_cast<bool>(io_status_block),
+                          static_cast<u32>(apc_routine_ptr))) {
+    io_status_block->status = X_STATUS_PENDING;
+    io_status_block->information = 0;
+    file->async_event->Reset();
+    if (ev) {
+      ev->Reset();
+    }
+    BackgroundReader::Request request;
+    request.file = std::move(file);
+    request.event = std::move(ev);
+    request.io_status_block = io_status_block.GetGuestAddress();
+    request.buffer = buffer.GetGuestAddress();
+    request.length = buffer_length;
+    request.offset = byte_offset;
+    request.apc_context = apc_context.GetGuestAddress();
+    kernel::GetCurrentState().GetBackgroundReader().Queue(std::move(request));
+    return X_STATUS_PENDING;
   }
 
   if (XSUCCEEDED(result)) {

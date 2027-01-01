@@ -50,6 +50,7 @@
 #include <rex/title.h>
 #include <rex/types.h>
 
+#include "kernel/background_reader.h"
 #include "kernel/shim/heap.h"
 #include "kernel/stfs_device_registry.h"
 
@@ -240,6 +241,9 @@ class TitleState : public ITitleExit,
 
   /** Returns the APU the XAudio and XMA exports reach, null before Launch. */
   kernel::APU* GetAPU() const { return apu_.get(); }
+
+  /** Returns the thread that serves the asynchronous file reads, started by the first of them. */
+  BackgroundReader& GetBackgroundReader();
 
   /** Parks or resumes the audio worker and the XMA decoder. */
   void SetAudioPaused(bool paused);
@@ -535,6 +539,8 @@ class TitleState : public ITitleExit,
   gpu::IGraphicsControl* graphics_ = nullptr;
   bool graphics_attached_ = false;
   std::unique_ptr<kernel::APU> apu_;
+  std::mutex background_reader_mutex_; /**< Guards the creation of background_reader_. */
+  std::unique_ptr<kernel::BackgroundReader> background_reader_;
 };
 
 /** Returns the kernel instance of a runtime, for the kernel, XAM and tests. */

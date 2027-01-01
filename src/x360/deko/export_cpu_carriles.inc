@@ -123,7 +123,7 @@ struct ExportCarriles {
 
 // EmpaquetarExport (export_crudo.h) of all the lanes at once, `n` elements after the index in eA. False, with nothing
 // done, when they do not share the stream. Keep the two the same.
-bool EmpaquetarCarriles(const V* eA, const V* eM, uint32_t n, ExportCarriles& x) {
+bool EmpaquetarCarriles(const V* eA, const V* eM, uint32_t n, uint32_t quarters, ExportCarriles& x) {
   const U d0 = U(eA[0]), d1 = U(eA[1]) + n, d2 = U(eA[2]), d3 = U(eA[3]);
   uint32_t l = 0;
   while (l < N && !x.si[l]) ++l;
@@ -142,7 +142,7 @@ bool EmpaquetarCarriles(const V* eA, const V* eM, uint32_t n, ExportCarriles& x)
   const I dentro = x.si & I((d1 >> 23) == 0x96u) & I((d1 & 0x7FFFFFu) < (cuantos & 0x7FFFFF));
   x.direccion = ((d1 & 0x7FFFFFu) << (dwords == 1 ? 2 : dwords == 2 ? 3 : 4)) + (base << 2);
   const bool cambia = (modo >> 19) & 1;
-  for (uint32_t k = 0; k < N / 4; ++k) {
+  for (uint32_t k = 0; k < quarters; ++k) {
     const float32x4_t v[4] = {eM[cambia ? 2 : 0].q[k], eM[1].q[k], eM[cambia ? 0 : 2].q[k], eM[3].q[k]};
     uint32x4_t p[4] = {};
     const auto fijo = [&](float32x4_t c, uint32_t bits) {
@@ -195,6 +195,7 @@ bool EmpaquetarCarriles(const V* eA, const V* eM, uint32_t n, ExportCarriles& x)
 }
 
 struct Maquina {
+  using Q = V::Q;
   const ProgramaExport& p;
   EntornoExport& e;
   std::span<const std::pair<uint32_t, uint32_t>> flujos;
@@ -218,8 +219,8 @@ struct Maquina {
   uint32_t hay_escritos = 0;  // which of `escritos` have something, a bit each
 
   Maquina(const ProgramaExport& programa, EntornoExport& entorno,
-          std::span<const std::pair<uint32_t, uint32_t>> f)
-      : p(programa), e(entorno), flujos(f), r(entorno.registros) {
+          std::span<const std::pair<uint32_t, uint32_t>> f, void (*const* runs)(Maquina&))
+      : p(programa), e(entorno), flujos(f), r(entorno.registros), compilado(runs) {
     v[kRanuraCero] = V{};
     v[kRanuraUno] = Todos(1.0f);
     std::memset(static_cast<void*>(eA), 0, sizeof(V) * (kRanuraPosicion - kRanuraEA));
@@ -228,13 +229,22 @@ struct Maquina {
       for (const auto& [ranura, registro] : p.sitios[forma]) {
         const uint32x4_t b = vreinterpretq_u32_f32(Plano(vreinterpretq_f32_u32(vld1q_dup_u32(r + registro))));
         const auto c = V::Q(vreinterpretq_f32_u32(veorq_u32(vandq_u32(b, y), x)));
-        V& en = v[ranura];
-        REX_CADA(k) en.q[k] = c;
+        constants[ranura - kRanuraConstantes] = c;
+        if (!runs) Spread(ranura);
       }
     }
+    if (runs) {
+      for (const uint16_t ranura : p.spread) Spread(ranura);
+    }
+  }
+  void Spread(uint16_t ranura) {
+    V& en = v[ranura];
+    REX_CADA(k) en.q[k] = constants[ranura - kRanuraConstantes];
   }
 
-  void (*const* compilado)(Maquina&) = nullptr;  // a function a run and a half: under the mask, and in every lane
+  void (*const* compilado)(Maquina&) = nullptr;  // two functions a run: under the mask, and in every lane
+  uint32_t quarters = N / 4;  // the vectors with a vertex: the compiled runs leave the rest alone
+  Q constants[kRanuras - kRanuraConstantes];  // what the compiled runs read instead of v's: a quarter of the memory
 
   void Alu(uint32_t desde, uint32_t hasta);
 
@@ -282,6 +292,12 @@ struct Maquina {
         const uint32x4_t en = vmlaq_n_u32(vdupq_n_u32(base), vreinterpretq_u32_s32(vcvtq_s32_f32(t)), i.zancada);
         dir.q[k] = U::Q(vbslq_u32(uint32x4_t(m.q[k]), en, uint32x4_t(dir.q[k])));
       }
+      // The vertices are anywhere in the pool: all asked for before the first is waited for.
+      for (uint32_t l = 0; l < quarters * 4; ++l) {
+        const uint8_t* const en = e.memoria + size_t(dir[l]) * 4;
+        __builtin_prefetch(en);
+        if (i.zancada > 4) __builtin_prefetch(en + i.zancada * 4 - 4);
+      }
     }
     const uint32_t techo = e.bytes_memoria >> 2, limite = std::min(fin, techo), orden = d1 & 3;
     const bool valida = (d0 & 3) == uint32_t(xe::FetchConstantType::kVertex);
@@ -290,7 +306,7 @@ struct Maquina {
         {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, {1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14},
         {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12}, {2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13}};
     const uint8x16_t gira = vld1q_u8(kOrden[orden]);
-    for (uint32_t k = 0; k < N / 4; ++k) {
+    for (uint32_t k = 0; k < quarters; ++k) {
       const uint32x4_t mk = uint32x4_t(m.q[k]);
       const uint32x4_t en = vaddq_u32(uint32x4_t(dir.q[k]), vdupq_n_u32(uint32_t(f.desplazamiento)));
       uint32x4_t d[4] = {};
@@ -411,7 +427,7 @@ struct Maquina {
   }
 
   // What was written to eM0-eM4 since the last alloc, for the lanes in m.
-  void Descarga(I m) {
+  [[gnu::noinline]] void Descarga(I m) {
     if (!hay_escritos) return;
     // Packed register by register, written vertex by vertex.
     ExportCarriles x[5];
@@ -423,7 +439,7 @@ struct Maquina {
       escritos[n] &= ~m;
       if (!Alguno(escritos[n])) hay_escritos &= ~(1u << n);
       cuales |= 1u << n;
-      if (EmpaquetarCarriles(eA, eM + n * 4, n, x[n])) continue;
+      if (EmpaquetarCarriles(eA, eM + n * 4, n, quarters, x[n])) continue;
       for (uint32_t l = 0; l < N; ++l) {
         x[n].dwords[l] = 0;
         if (!x[n].si[l]) continue;
@@ -439,7 +455,7 @@ struct Maquina {
         std::memcpy(x[n].valor[l], uno.valor, sizeof(uno.valor));
       }
     }
-    if (!cuales || EscribeJuntos(x, cuales)) return;
+    if (!cuales || (!e.contar && EscribeJuntos(x, cuales))) return;
     uint32_t desde = e.escrito_desde, hasta = e.escrito_hasta, escritos_dw = 0;
     std::pair<uint32_t, uint32_t> flujo = ultimo;  // the stream the last export fell in
     for (uint32_t l = 0; l < N; ++l) {
@@ -462,6 +478,7 @@ struct Maquina {
           e.fuera += dwords;
           continue;
         }
+        if (__builtin_expect(e.contar, 0) && !std::memcmp(e.memoria + en, y.valor[l], bytes)) e.iguales += dwords;
         if (dwords == 4) {
           std::memcpy(e.memoria + en, y.valor[l], 16);
         } else if (dwords == 2) {
@@ -521,9 +538,9 @@ struct Maquina {
     };
     if (std::has_single_bit(cuales)) {
       const ExportCarriles& y = x[std::countr_zero(cuales)];
-      for (uint32_t l = 0; l < N; ++l) pon(y, l);
+      for (uint32_t l = 0; l < quarters * 4; ++l) pon(y, l);
     } else {
-      for (uint32_t l = 0; l < N; ++l) {
+      for (uint32_t l = 0; l < quarters * 4; ++l) {
         for (uint32_t quedan = cuales; quedan; quedan &= quedan - 1) pon(x[std::countr_zero(quedan)], l);
       }
     }
@@ -535,7 +552,7 @@ struct Maquina {
   }
 
   // An exec's instructions for the lanes in `si`; `todas`: they are all the lanes there are.
-  void Tramos(const Flujo& f, const I& si, bool todas) {
+  [[gnu::noinline]] void Tramos(const Flujo& f, const I& si, bool todas) {
     m = si;
     todos = todas;
     for (uint32_t n = f.desde; n < f.hasta; ++n) {
@@ -550,7 +567,9 @@ struct Maquina {
       }
       if (t.clase == Instruccion::kAlu) {
         if (compilado) {
-          compilado[n * 2 + (todos ? 1 : 0)](*this);
+          const uint32_t which = n * 2 + (todos ? 1 : 0);
+          p.footprint.used[which >> 6] |= UINT64_C(1) << (which & 63);
+          compilado[which](*this);
         } else {
           Alu(t.desde, t.hasta);
         }
@@ -564,7 +583,13 @@ struct Maquina {
 
   void Corre(uint32_t primero, uint32_t cuantos) {
     const uint32_t fin = uint32_t(p.flujo.size());
-    std::memset(static_cast<void*>(reg), 0, sizeof(V) * 4 * p.registros);
+    if (quarters == N / 4) {
+      std::memset(static_cast<void*>(reg), 0, sizeof(V) * 4 * p.registros);
+    } else {
+      for (uint32_t n = 0; n < 4 * p.registros; ++n) {
+        for (uint32_t k = 0; k < quarters; ++k) v[kRanuraRegistros + n].q[k] = Q{};
+      }
+    }
     std::memset(static_cast<void*>(posicion), 0, sizeof(V) * 4);
     I vivas;  // the lanes that have not ended
     for (uint32_t l = 0; l < N; ++l) {
@@ -738,6 +763,33 @@ inline void ConPredicado(M& q, const Micro& o, F f) {
   Escribe<kTodos>(q, q.v[o.d], s);
 }
 
+// A constant by a relative address. Never inlined: compiled programs have hundreds of them, which were most of their code,
+// and a program that does not fit the instruction cache is read again from memory for every group.
+template <bool kTodos, Op kOp>
+[[gnu::noinline]] void RelativeConstant(Maquina& q, const Micro& o) {
+  const uint32_t* const c = q.r + kRegConstantesVs + (o.s[0] & 3);
+  if (kOp == Op::kConstanteA0 ? q.a0_igual : q.aL_igual) {
+    const uint32_t n = uint32_t(int32_t(o.s[0] >> 2) + (kOp == Op::kConstanteA0 ? q.a0_uno : q.aL_uno));
+    const Q s = Maquina::Plano(vreinterpretq_f32_u32(n < 256 ? vld1q_dup_u32(c + n * 4) : vdupq_n_u32(0)));
+    Cuartos<kTodos, 1>(q, o, [&](Q, Q, Q, Q) { return s; });
+  } else {
+    const I& a_ = kOp == Op::kConstanteA0 ? q.a0 : q.aL;
+    V s;
+    REX_CADA(k) {
+      const uint32x4_t n = vaddq_u32(uint32x4_t(a_.q[k]), vdupq_n_u32(o.s[0] >> 2));
+      const uint32x4_t si = vcltq_u32(n, vdupq_n_u32(256));
+      alignas(16) uint32_t en[4];
+      vst1q_u32(en, vshlq_n_u32(vandq_u32(n, si), 2));
+      uint32x4_t x = vld1q_dup_u32(c + en[0]);
+      x = vld1q_lane_u32(c + en[1], x, 1);
+      x = vld1q_lane_u32(c + en[2], x, 2);
+      x = vld1q_lane_u32(c + en[3], x, 3);
+      s.q[k] = Maquina::Plano(vreinterpretq_f32_u32(vandq_u32(x, si)));
+    }
+    Escribe<kTodos>(q, q.v[o.d], s);
+  }
+}
+
 template <bool kTodos, Op kOp, class M>
 [[gnu::always_inline]] inline void HazUna(M& q, const Micro& o) {
   const auto uno = [&](auto f) { Cuartos<kTodos, 1>(q, o, [&](Q a, Q, Q, Q) { return Q(f(a)); }); };
@@ -761,29 +813,7 @@ template <bool kTodos, Op kOp, class M>
     const QI y = QI(vdupq_n_s32(o.extra & 1 ? 0x7FFFFFFF : -1)), x = QI(vdupq_n_s32(o.extra & 2 ? INT32_MIN : 0));
     uno([&](Q a) { return (QI(a) & y) ^ x; });
   }
-  if constexpr (kOp == Op::kConstanteA0 || kOp == Op::kConstanteAL) {
-    const uint32_t* const c = q.r + kRegConstantesVs + (o.s[0] & 3);
-    if (kOp == Op::kConstanteA0 ? q.a0_igual : q.aL_igual) {
-      const uint32_t n = uint32_t(int32_t(o.s[0] >> 2) + (kOp == Op::kConstanteA0 ? q.a0_uno : q.aL_uno));
-      const Q s = Maquina::Plano(vreinterpretq_f32_u32(n < 256 ? vld1q_dup_u32(c + n * 4) : vdupq_n_u32(0)));
-      uno([&](Q) { return s; });
-    } else {
-      const I& a_ = kOp == Op::kConstanteA0 ? q.a0 : q.aL;
-      V s;
-      REX_CADA(k) {
-        const uint32x4_t n = vaddq_u32(uint32x4_t(a_.q[k]), vdupq_n_u32(o.s[0] >> 2));
-        const uint32x4_t si = vcltq_u32(n, vdupq_n_u32(256));
-        alignas(16) uint32_t en[4];
-        vst1q_u32(en, vshlq_n_u32(vandq_u32(n, si), 2));
-        uint32x4_t x = vld1q_dup_u32(c + en[0]);
-        x = vld1q_lane_u32(c + en[1], x, 1);
-        x = vld1q_lane_u32(c + en[2], x, 2);
-        x = vld1q_lane_u32(c + en[3], x, 3);
-        s.q[k] = Maquina::Plano(vreinterpretq_f32_u32(vandq_u32(x, si)));
-      }
-      Escribe<kTodos>(q, q.v[o.d], s);
-    }
-  }
+  if constexpr (kOp == Op::kConstanteA0 || kOp == Op::kConstanteAL) RelativeConstant<kTodos, kOp>(q, o);
   if constexpr (kOp == Op::kSatura) {
     uno([](Q a) {
       a = QElige(a > 0.0f, a, Q{});  // NaN: 0
@@ -911,32 +941,105 @@ void Maquina::Alu(uint32_t desde, uint32_t hasta) {
   tabla[size_t(o->op)](*this, o, p.micro.data() + hasta, tabla);
 }
 
-#ifdef REX_X360_EXPORT_COMPILADOS
-// A few slots of one quarter, for the compiled runs: the compiler keeps them in registers.
-template <uint32_t kCuantas>
-struct Cuarto {
-  struct Ranuras {
-    V s[kCuantas], pred;
-    V& operator[](uint32_t i) { return i == kRanuraPred ? pred : s[i]; }
-  } v;
-  I m;
-};
+#if defined(REX_X360_EXPORT_COMPILADOS) && defined(REX_EXPORT_COMPILED_WIDTH)
 #include REX_X360_EXPORT_COMPILADOS
+
+// Where the compiled functions begin, sorted: one ends where the next begins.
+const std::vector<const uint8_t*>& CompiledStarts() {
+  static const std::vector<const uint8_t*> starts = [] {
+    std::vector<const uint8_t*> x;
+    for (size_t n = 0; n < std::size(kCompilados); ++n) {
+      for (uint32_t k = 0; k < kCompiledSizes[n]; ++k) {
+        if (kCompilados[n][k]) x.push_back(reinterpret_cast<const uint8_t*>(kCompilados[n][k]));
+      }
+    }
+    std::sort(x.begin(), x.end());
+    return x;
+  }();
+  return starts;
+}
+
+void Ejecuta(const ProgramaExport& programa, EntornoExport& entorno, uint32_t primero, uint32_t cuenta,
+             std::span<const std::pair<uint32_t, uint32_t>> flujos);
+
+// What the next draws of the program will read, from what the last ones ran.
+void UpdateFootprint(const ProgramaExport& p) {
+  constexpr size_t kLine = 64;
+  constexpr size_t kLongest = 2048;  // past the last function of a group comes something else
+  auto& f = p.footprint;
+  std::vector<uintptr_t> lines;
+  const auto add = [&](const void* from, size_t bytes) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(from);
+    for (uintptr_t x = a & ~(kLine - 1); x < a + bytes; x += kLine) lines.push_back(x);
+  };
+  const auto& starts = CompiledStarts();
+  for (uint32_t n = 0; n < kCompiledSizes[p.compilado]; ++n) {
+    if (!((f.used[n >> 6] >> (n & 63)) & 1)) continue;
+    const auto* const from = reinterpret_cast<const uint8_t*>(kCompilados[p.compilado][n]);
+    const auto next = std::upper_bound(starts.begin(), starts.end(), from);
+    add(from, next == starts.end() ? kLine : std::min<size_t>(*next - from, kLongest));
+  }
+  // The runner's own code, about as long as it is.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpmf-conversions"
+  add(reinterpret_cast<const void*>(&Maquina::Tramos), 4096);
+  add(reinterpret_cast<const void*>(&Maquina::Descarga), 5120);
+#pragma GCC diagnostic pop
+  add(reinterpret_cast<const void*>(&Ejecuta), 4096);
+  add(reinterpret_cast<const void*>(&RelativeConstant<true, Op::kConstanteA0>), 320);
+  add(reinterpret_cast<const void*>(&RelativeConstant<true, Op::kConstanteAL>), 320);
+  add(kCompilados[p.compilado], kCompiledSizes[p.compilado] * sizeof(void*));
+  add(p.flujo.data(), p.flujo.size() * sizeof(Flujo));
+  add(p.tramos.data(), p.tramos.size() * sizeof(Tramo));
+  for (const Tramo& t : p.tramos) {
+    if (t.clase != Instruccion::kAlu) add(&p.codigo[t.desde], sizeof(Instruccion));
+  }
+  for (const auto& s : p.sitios) add(s.data(), s.size() * sizeof(s[0]));
+  std::sort(lines.begin(), lines.end());
+  lines.erase(std::unique(lines.begin(), lines.end()), lines.end());
+  f.lines.clear();
+  for (size_t n = 0; n < lines.size(); ++n) {
+    if (n && lines[n] == lines[n - 1] + kLine) {
+      ++f.lines.back().second;
+    } else {
+      f.lines.push_back({reinterpret_cast<const uint8_t*>(lines[n]), 1});
+    }
+  }
+  std::fill(f.used.begin(), f.used.end(), 0);
+}
 #endif
 
 void Ejecuta(const ProgramaExport& programa, EntornoExport& entorno, uint32_t primero, uint32_t cuenta,
              std::span<const std::pair<uint32_t, uint32_t>> flujos) {
-  Maquina m(programa, entorno, flujos);
-#ifdef REX_X360_EXPORT_COMPILADOS
-  if (programa.compilado >= 0) m.compilado = kCompilados[programa.compilado];
+  void (*const* runs)(Maquina&) = nullptr;
+#if defined(REX_X360_EXPORT_COMPILADOS) && defined(REX_EXPORT_COMPILED_WIDTH)
+  if (programa.compilado >= 0) {
+    runs = kCompilados[programa.compilado];
+    programa.footprint.used.resize((kCompiledSizes[programa.compilado] + 63) / 64);
+  }
 #endif
+  Maquina m(programa, entorno, flujos, runs);
+  const IdleState idle(programa, entorno);
   for (uint32_t i = 0; i < cuenta; i += N) {
+    const uint32_t cuantos = std::min(N, cuenta - i);
+    if (idle.Quietas(primero + i, cuantos)) {
+      ++entorno.saltados;
+      continue;
+    }
+    m.quarters = (cuantos + 3) / 4;
     m.v[kRanuraPs] = V{};
     m.pred = m.a0 = m.aL = I{};
     m.a0_uno = m.aL_uno = 0;
     m.a0_igual = m.aL_igual = true;
-    m.Corre(primero + i, std::min(N, cuenta - i));
+    const uint64_t replaced = entorno.dwords - entorno.iguales;
+    m.Corre(primero + i, cuantos);
+    ++entorno.grupos;
+    entorno.quietos += entorno.dwords - entorno.iguales == replaced;
   }
+#if defined(REX_X360_EXPORT_COMPILADOS) && defined(REX_EXPORT_COMPILED_WIDTH)
+  constexpr uint32_t kDrawsPerUpdate = 128;
+  if (runs && programa.footprint.draws++ % kDrawsPerUpdate == 0) UpdateFootprint(programa);
+#endif
 }
 
 #undef REX_CADA

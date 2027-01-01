@@ -107,6 +107,8 @@ X_STATUS XMADecoder::Setup() {
 void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
 #if REX_PLATFORM_SWITCH
   RexSwitchSetCurrentThreadPriority(REX_SWITCH_PRIO_AUDIO);
+  // Away from the core of the thread that reads the GPU's ring (the title keeps it on core 2).
+  RexSwitchKeepCurrentThreadOnCores(0b011, 1);
 #endif
   auto report = std::chrono::steady_clock::now();
   while (!stop.stop_requested()) {

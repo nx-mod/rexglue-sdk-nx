@@ -132,6 +132,17 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
    */
   static bool IsStopPending();
 
+  /**
+   * Asks for a host priority above the other game threads (Switch). The thread takes it itself, now
+   * when it is the caller and otherwise at its next kernel call.
+   *
+   * @param priority The Horizon priority, 0x2E to 0x3A. Any other value changes nothing.
+   */
+  void RequestPriority(i32 priority);
+
+  /** Gives up the calling thread's turn, also to threads of a lower priority. */
+  static void YieldTurn();
+
   /** Sleeps the calling thread, waking early to stop when it has a stop request. */
   static void SleepFor(std::chrono::microseconds duration);
 
@@ -338,6 +349,7 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   std::unique_ptr<SuspendWait> suspend_wait_;
   /** True when Suspend could not stop the thread, which suspends itself at its next CheckStop. */
   std::atomic<bool> suspend_deferred_{false};
+  std::atomic<i32> requested_priority_{0}; /**< Priority the thread has yet to take, or 0. */
 
   std::mutex thread_lock_; /**< Guards thread_name_, crash_name_ and the host thread name. */
 
@@ -383,6 +395,9 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   /** Blocks the calling thread until a resume clears its deferred suspend. */
   void TakeDeferredSuspend();
+
+  /** Gives the calling thread the priority RequestPriority asked for. */
+  void TakeRequestedPriority();
 
   /**
    * Returns the guest address of the process block the thread belongs to, 0 before the runtime has

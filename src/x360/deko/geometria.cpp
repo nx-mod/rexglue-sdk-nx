@@ -236,10 +236,10 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
     return {};
   }
   e.epoca = epoca_;
-  // Most of what a level draws never changes: after kMuyEstables checks, every other frame looks only at the first line
-  // and the last, which data replaced in place (what a level streams in) changes at once, and the rest at a whole phase.
+  // Most of what a level draws never changes: after kMuyEstables checks, three frames in four look only at the first
+  // line and the last, which data replaced in place (what a level streams in) changes at once, and the rest at a whole phase.
   if (e.tam && muestreo_ && !e.sin_muestra && e.estables >= kMuyEstables &&
-      ((fotograma_ + (e.datos >> 6)) & 0x1) != 0) {
+      ((fotograma_ + (e.datos >> 6)) & 0x3) != 0) {
     __builtin_prefetch(datos + ((bytes - 1) & ~(kLinea - 1)));
     if (Extremos(datos, bytes) == e.extremos) {
       estadisticas_.bytes_huella += 2 * kLinea;
@@ -254,9 +254,9 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
   // again one whose sample missed a change: a single one used to switch sampling off for all, and the game's 7 MB a
   // frame were hashed whole from then on.
   if (e.tam && e.fases_validas && muestreo_ && !e.sin_muestra && e.estables >= kEstables) {
-    // Past kMuyEstables every other frame gets here: every phase in turn all the same.
+    // Past kMuyEstables one frame in four gets here: every phase in turn all the same.
     const uint64_t turno = fotograma_ + (e.datos >> 6);
-    const uint32_t fase = uint32_t((e.estables >= kMuyEstables ? turno >> 1 : turno) % kFases);
+    const uint32_t fase = uint32_t((e.estables >= kMuyEstables ? turno >> 2 : turno) % kFases);
     uint64_t leidos = 0;
     const bool muestra_igual = HuellaFase(datos, bytes, fase, leidos) == e.fases[fase];
     estadisticas_.bytes_huella += leidos;

@@ -76,6 +76,12 @@ void HandleSetThreadName(GuestPtrT<X_EXCEPTION_RECORD> record) {
   if (thread) {
     REXKRNL_DEBUG("SetThreadName({}, {})", thread->GetThreadID(), name);
     thread->SetName(name);
+    // The thread a title launches with may only start the real one: Halo 3 names that one MAIN_THREAD.
+    // The frame waits for it, and among equals it waited for the other game threads' 10 ms turns.
+    if (name == "MAIN_THREAD") {
+      thread->RequestPriority(
+          kernel::GetCurrent().GetKernelSettings().main_thread_priority.Get());
+    }
   }
 }
 
