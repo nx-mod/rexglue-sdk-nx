@@ -1698,8 +1698,10 @@ REX_EXPORT(__imp__NtSignalAndWaitForSingleObjectEx,
            rex::kernel::xboxkrnl::NtSignalAndWaitForSingleObjectEx_entry)
 REX_EXPORT(__imp__KfAcquireSpinLock, rex::kernel::xboxkrnl::KfAcquireSpinLock_entry)
 REX_EXPORT_NO_STOP_CHECK(__imp__KfReleaseSpinLock, rex::kernel::xboxkrnl::KfReleaseSpinLock_entry)
-REX_EXPORT(__imp__KeAcquireSpinLockAtRaisedIrql,
-           rex::kernel::xboxkrnl::KeAcquireSpinLockAtRaisedIrql_entry)
+// Halo 3's sound threads raise the IRQL, take a lock, release it and lower the IRQL for every voice: one stop check in the
+// four calls, in KeRaiseIrqlToDpcLevel. Waiting for the lock still ends with a stop request.
+REX_EXPORT_NO_STOP_CHECK(__imp__KeAcquireSpinLockAtRaisedIrql,
+                         rex::kernel::xboxkrnl::KeAcquireSpinLockAtRaisedIrql_entry)
 REX_EXPORT(__imp__KeTryToAcquireSpinLockAtRaisedIrql,
            rex::kernel::xboxkrnl::KeTryToAcquireSpinLockAtRaisedIrql_entry)
 REX_EXPORT_NO_STOP_CHECK(__imp__KeReleaseSpinLockFromRaisedIrql,
@@ -1708,7 +1710,7 @@ REX_EXPORT(__imp__KeEnableFpuExceptions, rex::kernel::xboxkrnl::KeEnableFpuExcep
 REX_EXPORT(__imp__KeEnterCriticalRegion, rex::kernel::xboxkrnl::KeEnterCriticalRegion_entry)
 REX_EXPORT(__imp__KeLeaveCriticalRegion, rex::kernel::xboxkrnl::KeLeaveCriticalRegion_entry)
 REX_EXPORT(__imp__KeRaiseIrqlToDpcLevel, rex::kernel::xboxkrnl::KeRaiseIrqlToDpcLevel_entry)
-REX_EXPORT(__imp__KfLowerIrql, rex::kernel::xboxkrnl::KfLowerIrql_entry)
+REX_EXPORT_NO_STOP_CHECK(__imp__KfLowerIrql, rex::kernel::xboxkrnl::KfLowerIrql_entry)
 REX_EXPORT(__imp__NtQueueApcThread, rex::kernel::xboxkrnl::NtQueueApcThread_entry)
 REX_EXPORT(__imp__KeInitializeApc, rex::kernel::xboxkrnl::KeInitializeApc_entry)
 REX_EXPORT(__imp__KeInsertQueueApc, rex::kernel::xboxkrnl::KeInsertQueueApc_entry)

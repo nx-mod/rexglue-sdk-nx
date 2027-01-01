@@ -1,7 +1,6 @@
 // See export_cpu.h.
 #include <rex/x360/deko/export_cpu.h>
 
-#include <arm_neon.h>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -9,6 +8,11 @@
 #include <cmath>
 #include <cstring>
 #include <utility>
+
+#ifndef REX_X360_EXPORT_SOLO_OPERACIONES  // export_compilador.cpp takes only the decoder, on any computer
+#include <arm_neon.h>
+#endif
+#include <xxhash.h>
 
 #include <rex/xenos/ucode.h>
 #include <rex/x360/deko/export_crudo.h>
@@ -22,6 +26,7 @@ namespace {
 namespace uc = rex::xenos::ucode;
 namespace xe = rex::xenos;
 
+#ifndef REX_X360_EXPORT_SOLO_OPERACIONES
 // Sine, or cosine: x - n * pi/2 in three parts, then the quadrant's polynomial (Cephes sinf, cosf), about 1 ulp.
 template <bool kCoseno>
 inline float32x4_t SenoQ(float32x4_t x, uint32x4_t& raro) {
@@ -73,6 +78,7 @@ inline float32x4_t Log2Q(float32x4_t x, uint32x4_t& raro) {
   r = vaddq_f32(vaddq_f32(r, p), f);
   return vaddq_f32(r, vcvtq_f32_s32(e));
 }
+#endif
 
 struct Fuente {
   enum Tipo : uint8_t { kRegistro, kConstante, kConstanteA0, kConstanteAL } tipo = kRegistro;
@@ -181,10 +187,17 @@ struct ProgramaExport {
   uint32_t texturas = 0;
   std::array<uint32_t, 3> vertices{};
   uint32_t registros = 1;
+  uint64_t huella = 0;      // of its operations
+  int32_t compilado = -1;  // its place among the compiled ones
 };
+
+// del_disco: the vertex fetches have no format yet (the title fills them in); any will do to know the operations.
+std::shared_ptr<const ProgramaExport> CompilarExport(std::span<const uint32_t> mc, const char*& motivo, bool del_disco);
 
 namespace {
 void Bajar(ProgramaExport& p);
+uint64_t Huella(const ProgramaExport& p);
+int32_t Compilado(uint64_t huella);  // its place among the compiled ones, or -1
 }
 
 uint32_t TexturasDe(const ProgramaExport& p) { return p.texturas; }
@@ -212,6 +225,10 @@ bool EscribeMemoria(std::span<const uint32_t> mc) {
 }
 
 std::shared_ptr<const ProgramaExport> CompilarExport(std::span<const uint32_t> mc, const char*& motivo) {
+  return CompilarExport(mc, motivo, false);
+}
+
+std::shared_ptr<const ProgramaExport> CompilarExport(std::span<const uint32_t> mc, const char*& motivo, bool del_disco) {
   auto p = std::make_shared<ProgramaExport>();
   const auto no = [&](const char* por) {
     motivo = por;
@@ -302,6 +319,7 @@ std::shared_ptr<const ProgramaExport> CompilarExport(std::span<const uint32_t> m
             registro(fi.GetDest());
             if (fi.GetOpcode() == uc::FetchOpcode::kVertexFetch) {
               const uc::VertexFetchInstruction vf = fi.GetVertexFetch();
+              const auto formato = del_disco ? xe::VertexFormat::k_32_32_32_32_FLOAT : vf.GetDataFormat();
               i.clase = Instruccion::kVertice;
               i.mini = vf.IsMiniFetch();
               if (!i.mini) {
@@ -318,11 +336,11 @@ std::shared_ptr<const ProgramaExport> CompilarExport(std::span<const uint32_t> m
                 return no("constante de vertices que no existe");
               }
               p->vertices[i.fetch >> 5] |= 1u << (i.fetch & 31);
-              if (!xe::GetVertexFormatNeededWords(vf.GetDataFormat(), 0xF)) {
+              if (!xe::GetVertexFormatNeededWords(formato, 0xF)) {
                 return no("formato de vertices que no existe");
               }
               CargaVertice& cv = i.carga;
-              cv.formato = vf.GetDataFormat();
+              cv.formato = formato;
               cv.desplazamiento = vf.GetOffset();
               cv.escala = std::ldexp(1.0f, vf.GetExpAdjust());
               cv.origen = uint16_t(kRanuraRegistros + vf.GetSrcReg() * 4 + (vf.GetSrcSwizzle() & 3));
@@ -462,6 +480,8 @@ std::shared_ptr<const ProgramaExport> CompilarExport(std::span<const uint32_t> m
     return no("demasiados registros");
   }
   Bajar(*p);
+  p->huella = Huella(*p);
+  p->compilado = Compilado(p->huella);
   return p;
 }
 
@@ -795,6 +815,20 @@ struct Bajador {
 
 void Bajar(ProgramaExport& p) { Bajador{p}.Todo(); }
 
+// What the compiled runs depend on: the operations and the runs they are in, not the vertex fetches, which the title's
+// D3D fills in with the layout of the vertices.
+uint64_t Huella(const ProgramaExport& p) {
+  std::vector<uint32_t> x;
+  for (const Tramo& t : p.tramos) {
+    x.insert(x.end(), {t.clase, t.predicado, t.clase == Instruccion::kAlu ? t.desde : 0, t.clase == Instruccion::kAlu ? t.hasta : 0});
+  }
+  for (const Micro& m : p.micro) {
+    x.insert(x.end(), {uint32_t(m.op), m.extra, m.d, m.s[0], m.s[1], m.s[2], m.s[3]});
+  }
+  return XXH3_64bits(x.data(), x.size() * sizeof(uint32_t));
+}
+
+#ifndef REX_X360_EXPORT_SOLO_OPERACIONES
 // The Xenos has no denormals: with FPCR.FZ every operation takes and gives them as zeros of the same sign, so only what
 // comes from memory is flushed by hand (SinDenormales).
 struct SinDenormalesEnLaCpu {
@@ -819,6 +853,15 @@ constexpr uint32_t N = 16;
 #include "export_cpu_carriles.inc"
 }
 
+int32_t Compilado([[maybe_unused]] uint64_t huella) {
+#ifdef REX_X360_EXPORT_COMPILADOS
+  const auto& todas = carriles4::kHuellasCompiladas;
+  const auto es = std::find(std::begin(todas), std::end(todas), huella);
+  if (es != std::end(todas)) return int32_t(es - std::begin(todas));
+#endif
+  return -1;
+}
+
 }  // namespace
 
 // Most draws are of a few points: no wider than they need.
@@ -828,6 +871,10 @@ void EjecutarExport(const ProgramaExport& programa, EntornoExport& entorno, uint
   (cuenta <= 4 ? carriles4::Ejecuta : cuenta <= 8 ? carriles8::Ejecuta : carriles16::Ejecuta)(programa, entorno, primero,
                                                                                               cuenta, flujos);
 }
+#else
+int32_t Compilado(uint64_t) { return -1; }
+}  // namespace
+#endif
 
 // ---- Texture tables
 

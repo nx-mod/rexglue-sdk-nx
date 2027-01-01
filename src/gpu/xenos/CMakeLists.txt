@@ -324,6 +324,16 @@ if (REXGLUE_PLATFORM_SWITCH)
   )
   add_library(rex::gpu-xenos-deko3d ALIAS rexgpu-xenos-deko3d)
   target_include_directories(rexgpu-xenos-deko3d PUBLIC ${REXGLUE_ROOT}/src)
+  # The title's memory-export shaders as C++, from src/x360/deko/export_compilador.cpp; without it they are interpreted.
+  set(REXGLUE_X360_EXPORT_COMPILADOS "" CACHE FILEPATH "Compiled memory-export shaders of the title")
+  if (REXGLUE_X360_EXPORT_COMPILADOS)
+    set_source_files_properties(
+      ${REXGLUE_ROOT}/src/x360/deko/export_cpu.cpp
+      PROPERTIES
+        COMPILE_DEFINITIONS "REX_X360_EXPORT_COMPILADOS=\"${REXGLUE_X360_EXPORT_COMPILADOS}\""
+        OBJECT_DEPENDS "${REXGLUE_X360_EXPORT_COMPILADOS}"
+    )
+  endif ()
   target_compile_definitions(rexgpu-xenos-deko3d PUBLIC REX_GPU_XENOS_STATIC)
   target_link_libraries(
     rexgpu-xenos-deko3d

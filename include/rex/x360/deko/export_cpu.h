@@ -11,6 +11,10 @@
 // the same way they run without masks; when they part, each has its own place in the control flow and the lowest one
 // runs first, which joins them again after a forward jump or a loop. Results match Xenia's ShaderInterpreter (one
 // vertex at a time), plus the absolute value of constants, which that one leaves out and XenosRecomp applies.
+//
+// A title can have its programs compiled ahead of time (export_compilador.cpp, REXGLUE_X360_EXPORT_COMPILADOS in CMake):
+// the same operations without the table of handlers, about 1.4 times as fast. A program that is not among them is
+// interpreted.
 #pragma once
 
 #include <array>

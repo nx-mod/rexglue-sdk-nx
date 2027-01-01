@@ -234,6 +234,8 @@ struct Maquina {
     }
   }
 
+  void (*const* compilado)(Maquina&) = nullptr;  // a function a run and a half: under the mask, and in every lane
+
   void Alu(uint32_t desde, uint32_t hasta);
 
   static I Elige4(I m, I a, I b) { return (a & m) | (b & ~m); }
@@ -547,7 +549,11 @@ struct Maquina {
         todos = todas;
       }
       if (t.clase == Instruccion::kAlu) {
-        Alu(t.desde, t.hasta);
+        if (compilado) {
+          compilado[n * 2 + (todos ? 1 : 0)](*this);
+        } else {
+          Alu(t.desde, t.hasta);
+        }
       } else if (t.clase == Instruccion::kVertice) {
         Vertice(p.codigo[t.desde], m);
       } else {
@@ -703,13 +709,13 @@ inline Q QMayor(Q a, Q b) { return QElige(a >= b, a, b); }
 
 typedef void (*Hace)(Maquina&, const Micro*, const Micro*, const void*);
 
-template <bool kTodos>
-inline void Escribe(Maquina& q, V& d, const V& s) {
+template <bool kTodos, class M>
+inline void Escribe(M& q, V& d, const V& s) {
   REX_CADA(k) d.q[k] = kTodos ? s.q[k] : QElige(q.m.q[k], s.q[k], d.q[k]);
 }
 // f(a, b, c, e) of each quarter
-template <bool kTodos, uint32_t kFuentes, class F>
-inline void Cuartos(Maquina& q, const Micro& o, F f) {
+template <bool kTodos, uint32_t kFuentes, class M, class F>
+inline void Cuartos(M& q, const Micro& o, F f) {
   // Quarter by quarter: one only reads and writes its own, whatever slots the operands and the result share.
   const V &a = q.v[o.s[0]], &b = q.v[o.s[1]], &c = q.v[o.s[2]], &e = q.v[o.s[3]];
   V& d = q.v[o.d];
@@ -719,8 +725,8 @@ inline void Cuartos(Maquina& q, const Micro& o, F f) {
   }
 }
 // f(operands, condition&) -> result; the condition goes to the predicate
-template <bool kTodos, uint32_t kFuentes, class F>
-inline void ConPredicado(Maquina& q, const Micro& o, F f) {
+template <bool kTodos, uint32_t kFuentes, class M, class F>
+inline void ConPredicado(M& q, const Micro& o, F f) {
   V s, c;
   REX_CADA(k) {
     QI si;
@@ -732,8 +738,8 @@ inline void ConPredicado(Maquina& q, const Micro& o, F f) {
   Escribe<kTodos>(q, q.v[o.d], s);
 }
 
-template <bool kTodos, Op kOp>
-inline void HazUna(Maquina& q, const Micro& o) {
+template <bool kTodos, Op kOp, class M>
+[[gnu::always_inline]] inline void HazUna(M& q, const Micro& o) {
   const auto uno = [&](auto f) { Cuartos<kTodos, 1>(q, o, [&](Q a, Q, Q, Q) { return Q(f(a)); }); };
   const auto dos = [&](auto f) { Cuartos<kTodos, 2>(q, o, [&](Q a, Q b, Q, Q) { return Q(f(a, b)); }); };
   const auto tres = [&](auto f) { Cuartos<kTodos, 3>(q, o, [&](Q a, Q b, Q c, Q) { return Q(f(a, b, c)); }); };
@@ -905,9 +911,25 @@ void Maquina::Alu(uint32_t desde, uint32_t hasta) {
   tabla[size_t(o->op)](*this, o, p.micro.data() + hasta, tabla);
 }
 
+#ifdef REX_X360_EXPORT_COMPILADOS
+// A few slots of one quarter, for the compiled runs: the compiler keeps them in registers.
+template <uint32_t kCuantas>
+struct Cuarto {
+  struct Ranuras {
+    V s[kCuantas], pred;
+    V& operator[](uint32_t i) { return i == kRanuraPred ? pred : s[i]; }
+  } v;
+  I m;
+};
+#include REX_X360_EXPORT_COMPILADOS
+#endif
+
 void Ejecuta(const ProgramaExport& programa, EntornoExport& entorno, uint32_t primero, uint32_t cuenta,
              std::span<const std::pair<uint32_t, uint32_t>> flujos) {
   Maquina m(programa, entorno, flujos);
+#ifdef REX_X360_EXPORT_COMPILADOS
+  if (programa.compilado >= 0) m.compilado = kCompilados[programa.compilado];
+#endif
   for (uint32_t i = 0; i < cuenta; i += N) {
     m.v[kRanuraPs] = V{};
     m.pred = m.a0 = m.aL = I{};
