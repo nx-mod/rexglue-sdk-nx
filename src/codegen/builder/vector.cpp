@@ -70,10 +70,9 @@ bool Build<PPC_INST_VMADDFP>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(true);
   if (ctx.GetConfig().vector_math.vmaddfp == VectorMath::kFast) {
     ctx.Println(
-        "\tsimde_mm_store_ps({}.f32, simde_mm_add_ps(simde_mm_mul_ps(simde_mm_load_ps({}.f32), "
-        "simde_mm_load_ps({}.f32)), simde_mm_load_ps({}.f32)));",
-        ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]),
-        ctx.V(ctx.insn.operands[3]));
+        "\tsimde_mm_store_ps({}.f32, rex::ppc::vec_madd(simde_mm_load_ps({}.f32), "
+        "simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32)));",
+        ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]), ctx.V(ctx.insn.operands[3]));
     return true;
   }
   ctx.Println(
@@ -90,12 +89,9 @@ bool Build<PPC_INST_VNMSUBFP>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(true);
   if (ctx.GetConfig().vector_math.vnmsubfp == VectorMath::kFast) {
     ctx.Println(
-        "\tsimde_mm_store_ps({}.f32, "
-        "simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(simde_mm_load_ps({}.f32), "
-        "simde_mm_load_ps({}.f32)), simde_mm_load_ps({}.f32)), "
-        "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000)))));",
-        ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]),
-        ctx.V(ctx.insn.operands[3]));
+        "\tsimde_mm_store_ps({}.f32, rex::ppc::vec_nmsub(simde_mm_load_ps({}.f32), "
+        "simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32)));",
+        ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]), ctx.V(ctx.insn.operands[3]));
     return true;
   }
   ctx.Println(
@@ -110,14 +106,20 @@ bool Build<PPC_INST_VNMSUBFP>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_VMAXFP>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(true);
-  ctx.EmitVecFPBinary("max");
+  ctx.Println(
+      "\tsimde_mm_store_ps({}.f32, rex::ppc::vec_max(simde_mm_load_ps({}.f32), "
+      "simde_mm_load_ps({}.f32)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VMINFP>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(true);
-  ctx.EmitVecFPBinary("min");
+  ctx.Println(
+      "\tsimde_mm_store_ps({}.f32, rex::ppc::vec_min(simde_mm_load_ps({}.f32), "
+      "simde_mm_load_ps({}.f32)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
@@ -125,7 +127,9 @@ template <>
 bool Build<PPC_INST_VREFP>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(true);
   if (ctx.GetConfig().vector_math.vrefp == VectorMath::kFast) {
-    ctx.EmitVecFPUnaryExpr("simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_load_ps({vA}.f32))");
+    ctx.Println(
+        "\tsimde_mm_store_ps({}.f32, rex::ppc::vec_recip(simde_mm_load_ps({}.f32)));",
+        ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]));
     return true;
   }
   ctx.EmitVecFPUnaryExpr(
@@ -137,8 +141,9 @@ template <>
 bool Build<PPC_INST_VRSQRTEFP>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(true);
   if (ctx.GetConfig().vector_math.vrsqrtefp == VectorMath::kFast) {
-    ctx.EmitVecFPUnaryExpr(
-        "simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(simde_mm_load_ps({vA}.f32)))");
+    ctx.Println(
+        "\tsimde_mm_store_ps({}.f32, rex::ppc::vec_rsqrt(simde_mm_load_ps({}.f32)));",
+        ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]));
     return true;
   }
   ctx.EmitVecFPUnaryExpr(
@@ -177,7 +182,9 @@ bool Build<PPC_INST_VEXPTEFP>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_VLOGEFP>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(true);
-  ctx.EmitVecFPUnaryExpr("rex::ppc::simd::Log2Estimate(simde_mm_load_ps({vA}.f32), ctx.vscr.nj)");
+  ctx.Println(
+      "\tsimde_mm_store_ps({}.f32, rex::ppc::vec_log2(simde_mm_load_ps({}.f32)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]));
   return true;
 }
 
@@ -187,8 +194,8 @@ bool Build<PPC_INST_VMSUM3FP128>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(true);
   if (ctx.GetConfig().vector_math.vmsum3fp128 == VectorMath::kFast) {
     ctx.Println(
-        "\tsimde_mm_store_ps({}.f32, simde_mm_dp_ps(simde_mm_load_ps({}.f32), "
-        "simde_mm_load_ps({}.f32), 0xEF));",
+        "\tsimde_mm_store_ps({}.f32, rex::ppc::vec_dot3(simde_mm_load_ps({}.f32), "
+        "simde_mm_load_ps({}.f32)));",
         ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
     return true;
   }
@@ -205,8 +212,8 @@ bool Build<PPC_INST_VMSUM4FP128>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(true);
   if (ctx.GetConfig().vector_math.vmsum4fp128 == VectorMath::kFast) {
     ctx.Println(
-        "\tsimde_mm_store_ps({}.f32, simde_mm_dp_ps(simde_mm_load_ps({}.f32), "
-        "simde_mm_load_ps({}.f32), 0xFF));",
+        "\tsimde_mm_store_ps({}.f32, rex::ppc::vec_dot4(simde_mm_load_ps({}.f32), "
+        "simde_mm_load_ps({}.f32)));",
         ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
     return true;
   }
@@ -595,12 +602,10 @@ template <>
 bool Build<PPC_INST_VSEL>(BuilderContext& ctx) {
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_or_si128(simde_mm_andnot_si128(simde_mm_load_si128((simde__m128i*){}.u8), "
-      "simde_mm_load_si128((simde__m128i*){}.u8)), "
-      "simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u8), "
-      "simde_mm_load_si128((simde__m128i*){}.u8))));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[3]), ctx.V(ctx.insn.operands[1]),
-      ctx.V(ctx.insn.operands[3]), ctx.V(ctx.insn.operands[2]));
+      "rex::ppc::vec_select(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]), ctx.V(ctx.insn.operands[3]));
   return true;
 }
 
@@ -816,8 +821,7 @@ bool Build<PPC_INST_VCTSXS>(BuilderContext& ctx) {
           : std::format("simde_mm_load_ps({}.f32)", ctx.V(ctx.insn.operands[1]));
   ctx.Println("\tctx.vscr.sat |= u8(rex::ppc::simd::IsConvertSaturating<true>({}));", scaled);
   ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*){}.s32, rex::ppc::simd::ConvertSaturate<i32, "
-      "f32>({}));",
+      "\tsimde_mm_store_si128((simde__m128i*){}.s32, rex::ppc::vec_cts({}));",
       ctx.V(ctx.insn.operands[0]), scaled);
   return true;
 }
@@ -844,15 +848,14 @@ bool Build<PPC_INST_VCFUX>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(true);
   ctx.Print("\tsimde_mm_store_ps({}.f32, ", ctx.V(ctx.insn.operands[0]));
   if (ctx.insn.operands[2] != 0) {
-    const f32 value = std::ldexp(1.0f, -static_cast<i32>(ctx.insn.operands[2]));
+    const float value = std::ldexp(1.0f, -static_cast<i32>(ctx.insn.operands[2]));
     ctx.Println(
-        "simde_mm_mul_ps(rex::ppc::simd::Convert<f32, "
-        "u32>(simde_mm_load_si128((simde__m128i*){}.u32)"
+        "simde_mm_mul_ps(rex::ppc::vec_cfu(simde_mm_load_si128((simde__m128i*){}.u32)"
         "), "
         "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x{:X})))));",
-        ctx.V(ctx.insn.operands[1]), std::bit_cast<u32>(value));
+        ctx.V(ctx.insn.operands[1]), *reinterpret_cast<const u32*>(&value));
   } else {
-    ctx.Println("rex::ppc::simd::Convert<f32, u32>(simde_mm_load_si128((simde__m128i*){}.u32)));",
+    ctx.Println("rex::ppc::vec_cfu(simde_mm_load_si128((simde__m128i*){}.u32)));",
                 ctx.V(ctx.insn.operands[1]));
   }
   return true;
@@ -868,8 +871,7 @@ bool Build<PPC_INST_VCTUXS>(BuilderContext& ctx) {
           : std::format("simde_mm_load_ps({}.f32)", ctx.V(ctx.insn.operands[1]));
   ctx.Println("\tctx.vscr.sat |= u8(rex::ppc::simd::IsConvertSaturating<false>({}));", scaled);
   ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*){}.u32, rex::ppc::simd::ConvertSaturate<u32, "
-      "f32>({}));",
+      "\tsimde_mm_store_si128((simde__m128i*){}.u32, rex::ppc::vec_ctu({}));",
       ctx.V(ctx.insn.operands[0]), scaled);
   return true;
 }
@@ -912,12 +914,20 @@ bool Build<PPC_INST_VMRGLW>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VPERM>(BuilderContext& ctx) {
+  if (ctx.insn.operands[1] == ctx.insn.operands[2]) {
+    ctx.Println(
+        "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+        "rex::ppc::vec_perm(simde_mm_load_si128((simde__m128i*){}.u8), "
+        "simde_mm_load_si128((simde__m128i*){}.u8)));",
+        ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[3]));
+    return true;
+  }
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "rex::ppc::simd::PermuteBytes(simde_mm_load_si128((simde__m128i*){}.u8), "
-      "simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]),
-      ctx.V(ctx.insn.operands[3]));
+      "rex::ppc::vec_perm(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]), ctx.V(ctx.insn.operands[3]));
   return true;
 }
 
@@ -949,7 +959,11 @@ bool Build<PPC_INST_VRLIMI128>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSLB>(BuilderContext& ctx) {
-  ctx.EmitVecVarShift("ShiftLeftLanes<u8>", "epi8", 0x7);
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_shl8(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
@@ -966,35 +980,51 @@ bool Build<PPC_INST_VSLDOI>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSLH>(BuilderContext& ctx) {
-  ctx.EmitVecVarShift("ShiftLeftLanes<u16>", "epi16", 0xF);
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_shl16(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VSRH>(BuilderContext& ctx) {
-  ctx.EmitVecVarShift("ShiftRightLanes<u16>", "epi16", 0xF);
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_shr16(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VSRB>(BuilderContext& ctx) {
-  for (size_t i = 0; i < 16; i++)
-    ctx.Println("\t{}.u8[{}] = {}.u8[{}] >> ({}.u8[{}] & 0x7);", ctx.V(ctx.insn.operands[0]), i,
-                ctx.V(ctx.insn.operands[1]), i, ctx.V(ctx.insn.operands[2]), i);
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_shr8(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VSRAB>(BuilderContext& ctx) {
-  for (size_t i = 0; i < 16; i++)
-    ctx.Println("\t{}.s8[{}] = {}.s8[{}] >> ({}.u8[{}] & 0x7);", ctx.V(ctx.insn.operands[0]), i,
-                ctx.V(ctx.insn.operands[1]), i, ctx.V(ctx.insn.operands[2]), i);
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_sra8(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VSRAH>(BuilderContext& ctx) {
-  ctx.EmitVecVarShift("ShiftRightLanes<i16>", "epi16", 0xF);
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_sra16(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
@@ -1011,30 +1041,21 @@ bool Build<PPC_INST_VRLB>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VRLH>(BuilderContext& ctx) {
-  auto v_d = ctx.V(ctx.insn.operands[0]);
-  auto v_a = ctx.V(ctx.insn.operands[1]);
-  auto v_b = ctx.V(ctx.insn.operands[2]);
-  ctx.Println("\t{{");
-  ctx.Println("\t\tsimde__m128i a = simde_mm_load_si128((simde__m128i*){}.u8);", v_a);
-  ctx.Println("\t\tsimde__m128i sh = simde_mm_and_si128(");
-  ctx.Println("\t\t\tsimde_mm_load_si128((simde__m128i*){}.u8), simde_mm_set1_epi16(0xF));", v_b);
-  ctx.Println("\t\tsimde__m128i rsh = simde_mm_sub_epi16(simde_mm_set1_epi16(16), sh);");
-  ctx.Println("\t\tsimde__m128i result = simde_mm_or_si128(");
-  ctx.Println("\t\t\trex::ppc::simd::ShiftLeftLanes<u16>(a, sh),");
-  ctx.Println("\t\t\trex::ppc::simd::ShiftRightLanes<u16>(a, rsh));");
-  ctx.Println("\t\tsimde_mm_store_si128((simde__m128i*){}.u8, result);", v_d);
-  ctx.Println("\t}}");
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_rol16(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VRLW>(BuilderContext& ctx) {
-  for (size_t i = 0; i < 4; i++) {
-    ctx.Println("\t{{ u32 sh = {}.u32[{}] & 0x1F;", ctx.V(ctx.insn.operands[2]), i);
-    ctx.Println("\t{}.u32[{}] = ({}.u32[{}] << sh) | (sh ? ({}.u32[{}] >> (32 - sh)) : 0); }}",
-                ctx.V(ctx.insn.operands[0]), i, ctx.V(ctx.insn.operands[1]), i,
-                ctx.V(ctx.insn.operands[1]), i);
-  }
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_rol32(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
@@ -1073,18 +1094,11 @@ bool Build<PPC_INST_VSRO>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSLW>(BuilderContext& ctx) {
-  auto v_d = ctx.V(ctx.insn.operands[0]);
-  auto v_a = ctx.V(ctx.insn.operands[1]);
-  auto v_b = ctx.V(ctx.insn.operands[2]);
-  ctx.Println("\t{{");
-  ctx.Println("\t\tsimde__m128i a = simde_mm_load_si128((simde__m128i*){}.u8);", v_a);
-  ctx.Println("\t\tsimde__m128i b = simde_mm_load_si128((simde__m128i*){}.u8);", v_b);
-  ctx.Println("\t\tsimde__m128i shift = simde_mm_and_si128(b, simde_mm_set1_epi32(0x1F));");
   ctx.Println(
-      "\t\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_sllv_epi32(a, shift));",
-      v_d);
-  ctx.Println("\t}}");
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_shl32(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
@@ -1100,40 +1114,41 @@ bool Build<PPC_INST_VSR>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSRAW>(BuilderContext& ctx) {
-  for (size_t i = 0; i < 4; i++)
-    ctx.Println("\t{}.s32[{}] = {}.s32[{}] >> ({}.u8[{}] & 0x1F);", ctx.V(ctx.insn.operands[0]), i,
-                ctx.V(ctx.insn.operands[1]), i, ctx.V(ctx.insn.operands[2]), i * 4);
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_sra32(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VSRW>(BuilderContext& ctx) {
-  for (size_t i = 0; i < 4; i++)
-    ctx.Println("\t{}.u32[{}] = {}.u32[{}] >> ({}.u8[{}] & 0x1F);", ctx.V(ctx.insn.operands[0]), i,
-                ctx.V(ctx.insn.operands[1]), i, ctx.V(ctx.insn.operands[2]), i * 4);
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_shr32(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VSPLTB>(BuilderContext& ctx) {
-  u32 perm = 15 - ctx.insn.operands[2];
+  // The guest's element, in the reversed vector.
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*){}.u8), "
-      "simde_mm_set1_epi8(char(0x{:X}))));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), perm);
+      "rex::ppc::vec_splat8<{}>(simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), 15 - ctx.insn.operands[2], ctx.V(ctx.insn.operands[1]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VSPLTH>(BuilderContext& ctx) {
-  u32 perm = 7 - ctx.insn.operands[2];
-  perm = (perm * 2) | ((perm * 2 + 1) << 8);
+  // The guest's element, in the reversed vector.
   ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*){}.u16, "
-      "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*){}.u16), "
-      "simde_mm_set1_epi16(short(0x{:X}))));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), perm);
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_splat16<{}>(simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), 7 - ctx.insn.operands[2], ctx.V(ctx.insn.operands[1]));
   return true;
 }
 
@@ -1207,50 +1222,41 @@ template <>
 bool Build<PPC_INST_VPKUHUM>(BuilderContext& ctx) {
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_packus_epi16(simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u16), "
-      "simde_mm_set1_epi16(0xFF)), simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u16), "
-      "simde_mm_set1_epi16(0xFF))));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[2]), ctx.V(ctx.insn.operands[1]));
+      "rex::ppc::vec_pack_u16_mod(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VPKUHUS>(BuilderContext& ctx) {
   EmitSaturation(ctx, "IsPackSaturating<16, false>");
-  // packus reads inputs as signed so unsigned saturation is custom, and vD may alias vA or vB
-  for (size_t i = 0; i < 8; i++) {
-    ctx.Println("\t{}.u8[{}] = {}.u16[{}] > 0xFF ? 0xFF : (u8){}.u16[{}];", ctx.VTemp(), 15 - i,
-                ctx.V(ctx.insn.operands[1]), 7 - i, ctx.V(ctx.insn.operands[1]), 7 - i);
-    ctx.Println("\t{}.u8[{}] = {}.u16[{}] > 0xFF ? 0xFF : (u8){}.u16[{}];", ctx.VTemp(), 7 - i,
-                ctx.V(ctx.insn.operands[2]), 7 - i, ctx.V(ctx.insn.operands[2]), 7 - i);
-  }
-  ctx.Println("\t{} = {};", ctx.V(ctx.insn.operands[0]), ctx.VTemp());
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_pack_u16_sat(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VPKUWUM>(BuilderContext& ctx) {
   ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*){}.u16, "
-      "simde_mm_packus_epi32(simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u32), "
-      "simde_mm_set1_epi32(0xFFFF)), "
-      "simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u32), "
-      "simde_mm_set1_epi32(0xFFFF))));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[2]), ctx.V(ctx.insn.operands[1]));
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_pack_u32_mod(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VPKUWUS>(BuilderContext& ctx) {
   EmitSaturation(ctx, "IsPackSaturating<32, false>");
-  // packus reads inputs as signed so unsigned saturation is custom, and vD may alias vA or vB
-  for (size_t i = 0; i < 4; i++) {
-    ctx.Println("\t{}.u16[{}] = {}.u32[{}] > 0xFFFF ? 0xFFFF : (u16){}.u32[{}];", ctx.VTemp(),
-                7 - i, ctx.V(ctx.insn.operands[1]), 3 - i, ctx.V(ctx.insn.operands[1]), 3 - i);
-    ctx.Println("\t{}.u16[{}] = {}.u32[{}] > 0xFFFF ? 0xFFFF : (u16){}.u32[{}];", ctx.VTemp(),
-                3 - i, ctx.V(ctx.insn.operands[2]), 3 - i, ctx.V(ctx.insn.operands[2]), 3 - i);
-  }
-  ctx.Println("\t{} = {};", ctx.V(ctx.insn.operands[0]), ctx.VTemp());
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_pack_u32_sat(simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
   return true;
 }
 

@@ -19,6 +19,8 @@
 #include <format>
 #include <memory>
 
+#include <rex/platform.h>
+#include <rex/string/numeric.h>
 #include <rex/string/text.h>
 
 #include "xenos/shader/texture_fetch_field.h"
@@ -632,7 +634,12 @@ std::string HLSLShaderTranslator::FormatLiteralComponent(const InstructionOperan
   std::string text = FormatFloat(value);
   // The text has to read back as the same float whether the compiler rounds it once or twice.
   double parsed = 0.0;
+#if REX_PLATFORM_MAC
+  // Apple's from_chars reads floating point from macOS 26 on only.
+  rex::string::detail::portable_float_from_chars(text.data(), text.data() + text.size(), parsed);
+#else
   std::from_chars(text.data(), text.data() + text.size(), parsed);
+#endif
   if (static_cast<f32>(parsed) != value || std::signbit(parsed) != std::signbit(value)) {
     return std::format("asfloat(0x{:X}u)", std::bit_cast<u32>(value));
   }

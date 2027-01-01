@@ -29,6 +29,7 @@ target_sources(
           path_settings.cpp
           process_control.cpp
           driver_context.cpp
+          diario.cpp
           driver_select.cpp
           platform/file.cpp
           platform/locale_parse.cpp
@@ -100,6 +101,7 @@ if (REXGLUE_PLATFORM_SWITCH)
             switch/mapped_memory_switch.cpp
             switch/memory_switch.cpp
             switch/platform_switch.cpp
+            switch/relojes_switch.cpp
             switch/switch_libc_supplement.c
             switch/threading_switch.cpp
   )
@@ -227,10 +229,7 @@ target_link_libraries(
 
 if (WIN32)
   target_link_libraries(rexbase PRIVATE winmm ws2_32)
-elseif (REXGLUE_PLATFORM_SWITCH)
-  # portlibs' libiconv, whose header hides newlib's.
-  target_link_libraries(rexbase PUBLIC iconv)
-else ()
+elseif (NOT REXGLUE_PLATFORM_SWITCH)
   find_package(Iconv REQUIRED)
   target_link_libraries(rexbase PUBLIC Iconv::Iconv)
 endif ()

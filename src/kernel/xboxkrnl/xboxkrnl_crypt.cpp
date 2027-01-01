@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include <rex/logging/log_category.h>
@@ -27,6 +28,7 @@
 
 #include "kernel/title_state.h"
 #include "kernel/kernel.h"
+#include "kernel/xboxkrnl/sha1_blocks.h"
 #include "excrypt.h"
 
 extern "C" {
@@ -166,7 +168,7 @@ void XeCryptShaUpdate_entry(GuestPtrT<XECRYPT_SHA_STATE> sha_state, MappedVoid i
                             u32 input_size) {
   EXCRYPT_SHA_STATE state;
   ToHost(*sha_state, state);
-  ExCryptShaUpdate(&state, input.As<const u8*>(), input_size);
+  detail::Sha1Update(&state, input.As<const u8*>(), input_size);
   ToGuest(state, *sha_state);
 }
 
@@ -179,8 +181,17 @@ void XeCryptShaFinal_entry(GuestPtrT<XECRYPT_SHA_STATE> sha_state, MappedVoid ou
 
 void XeCryptSha_entry(MappedVoid input_1, u32 input_1_size, MappedVoid input_2, u32 input_2_size,
                       MappedVoid input_3, u32 input_3_size, MappedVoid output, u32 output_size) {
-  ExCryptSha(input_1.As<const u8*>(), input_1_size, input_2.As<const u8*>(), input_2_size,
-             input_3.As<const u8*>(), input_3_size, output.As<u8*>(), output_size);
+  EXCRYPT_SHA_STATE state{};
+  ExCryptShaInit(&state);
+  const std::pair<const u8*, u32> inputs[] = {{input_1.As<const u8*>(), input_1_size},
+                                              {input_2.As<const u8*>(), input_2_size},
+                                              {input_3.As<const u8*>(), input_3_size}};
+  for (const auto& [data, size] : inputs) {
+    if (data && size) {
+      detail::Sha1Update(&state, data, size);
+    }
+  }
+  ExCryptShaFinal(&state, output.As<u8*>(), output_size);
 }
 
 void XeCryptSha256Init_entry(GuestPtrT<XECRYPT_SHA256_STATE> sha_state) {
@@ -1162,7 +1173,7 @@ void XeCryptHmacShaUpdate_entry(GuestPtrT<XECRYPT_HMACSHA_STATE> hmac_state, Map
                                 u32 input_size) {
   EXCRYPT_HMACSHA_STATE state;
   ToHost(*hmac_state, state);
-  ExCryptHmacShaUpdate(&state, input.As<const u8*>(), input_size);
+  detail::Sha1Update(&state.ShaState[0], input.As<const u8*>(), input_size);
   ToGuest(state, *hmac_state);
 }
 

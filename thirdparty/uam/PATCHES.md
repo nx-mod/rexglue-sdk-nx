@@ -244,6 +244,18 @@ process per shader.
    many blocks, so a comparison could end one and the branch on it start the block after: whole 4x8-pixel warps took the
    wrong side (37 of 157 of Halo 3's pixel shaders had such a pair). It now waits for every result still on its way.
 
+30. **Compile time, the same code out** (Guilma's halo3-nx, 2026-12-26; its patch 28). Checked byte for byte on 337 compiles of Halo 3's shaders:
+   2.7 times faster over all, 4 times for the largest (55 KB of code).
+   - `mesa-imported/codegen/nv50_ir_util.{h,cpp}`: `Interval` keeps its ranges in a sorted array instead of a linked list
+     walked from its head; `BitSet::word`.
+   - `nv50_ir_ra.cpp`, `BuildIntervalsPass::visit`: the live values by words of the set, not one test a value a block.
+   - `nv50_ir_peephole.cpp`, `LocalCSE`: only the lists it used are cleared after each block, not one for every operation.
+   - `state_tracker/st_glsl_to_tgsi.cpp`: `copy_propagate` and `eliminate_dead_code` walk the channels in use, not every
+     temporary at every instruction.
+   - `uam_api.cpp`: calls `uam_heap_enter` and `uam_heap_leave`, if the program has them, around each compile: on the Switch,
+     memory without locks for this thread (`src/base/switch/heap_compilador.h`). newlib has one lock for the process: a
+     quarter of a compile went there, and the game's threads waited for it.
+
 Patches 8 to 26 come from fh1-nx (https://github.com/KazekiKitten/fh1-nx, GPL-3.0), which credits the ports they began in.
 
 PC-only test switches of the tool (environment; never read on the console): `UAM_SCHED` (the latencies), `UAM_SCHED_CHECK`,

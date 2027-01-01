@@ -55,6 +55,9 @@ uint64_t HuellaLinea(const uint8_t* datos, uint32_t bytes, uint32_t i) {
 
 uint64_t AlmacenGeometria::Huellas(const uint8_t* datos, uint32_t bytes, uint64_t* fases) {
   const uint32_t lineas = (bytes + kLinea - 1) / kLinea;
+  for (uint32_t i = 0; i < std::min(lineas, kFases); ++i) {
+    __builtin_prefetch(datos + size_t(i) * kLinea);
+  }
   if (lineas <= kFases) {
     return XXH3_64bits(datos, bytes);  // too small for a sample to save anything
   }
@@ -78,10 +81,27 @@ uint64_t AlmacenGeometria::Huellas(const uint8_t* datos, uint32_t bytes, uint64_
   return completa;
 }
 
+uint64_t AlmacenGeometria::Extremos(const uint8_t* datos, uint32_t bytes) {
+  // Seeded: folded with itself, the only line of a small range would always give the same.
+  return Plegar(Plegar(0xA4093822299F31D0ull, HuellaLinea(datos, bytes, 0)),
+                HuellaLinea(datos, bytes, (bytes + kLinea - 1) / kLinea - 1));
+}
+
 uint64_t AlmacenGeometria::HuellaFase(const uint8_t* datos, uint32_t bytes, uint32_t fase, uint64_t& leidos) {
   const uint32_t lineas = (bytes + kLinea - 1) / kLinea;
   uint64_t h = 0x13198A2E03707344ull + fase;
+  // The lines are kFases apart and mostly out of the cache, where no hardware prefetcher follows: asked for ahead, their
+  // waits overlap instead of adding up.
+  constexpr uint32_t kDelante = 6;
+  __builtin_prefetch(datos);
+  __builtin_prefetch(datos + size_t(lineas - 1) * kLinea);
+  for (uint32_t i = fase, n = 0; i < lineas && n < kDelante; i += kFases, ++n) {
+    __builtin_prefetch(datos + size_t(i) * kLinea);
+  }
   for (uint32_t i = fase; i < lineas; i += kFases) {
+    if (const uint32_t luego = i + kDelante * kFases; luego < lineas) {
+      __builtin_prefetch(datos + size_t(luego) * kLinea);
+    }
     h = Plegar(h, HuellaLinea(datos, bytes, i));
     leidos += kLinea;
   }
@@ -101,7 +121,7 @@ void AlmacenGeometria::Crear(Nucleo& nucleo, uint32_t mb, bool muestreo) {
   cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(bloque_));
   gpu_ = dkMemBlockGetGpuAddr(bloque_);
   libres_.assign(1, {0u, uint32_t(bytes_total_)});
-  tabla_.reserve(1u << 15);
+  tabla_.reserve(1u << 16);  // Halo 3 knows 48,000 ranges: growing is a hitch too
 }
 
 void AlmacenGeometria::Destruir() {
@@ -163,8 +183,7 @@ void AlmacenGeometria::NuevoTrabajo(uint64_t trabajo_abierto) {
 void AlmacenGeometria::NuevoFotograma(uint64_t fotograma) {
   fotograma_ = fotograma;
   Olvidar();
-  if (activo() && fotograma_ - barrido_ >= 128) {
-    barrido_ = fotograma_;
+  if (activo()) {
     Barrer();
   }
 }
@@ -217,12 +236,27 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
     return {};
   }
   e.epoca = epoca_;
+  // Most of what a level draws never changes: after kMuyEstables checks, every other frame looks only at the first line
+  // and the last, which data replaced in place (what a level streams in) changes at once, and the rest at a whole phase.
+  if (e.tam && muestreo_ && !e.sin_muestra && e.estables >= kMuyEstables &&
+      ((fotograma_ + (e.datos >> 6)) & 0x1) != 0) {
+    __builtin_prefetch(datos + ((bytes - 1) & ~(kLinea - 1)));
+    if (Extremos(datos, bytes) == e.extremos) {
+      estadisticas_.bytes_huella += 2 * kLinea;
+      ++estadisticas_.rapidos;
+      ++estadisticas_.aciertos;
+      estadisticas_.bytes_aciertos += bytes;
+      return {&e, gpu_ + e.offset, e.vmin, e.vmax};
+    }
+  }
   // A stored range with its phase hashes: one eighth of its lines (rotating, so every line is read at least once
   // every kFases frames) plus the first and the last. Only ranges that have stayed the same for a while, and never
   // again one whose sample missed a change: a single one used to switch sampling off for all, and the game's 7 MB a
   // frame were hashed whole from then on.
   if (e.tam && e.fases_validas && muestreo_ && !e.sin_muestra && e.estables >= kEstables) {
-    const uint32_t fase = uint32_t((fotograma_ + (e.datos >> 6)) % kFases);
+    // Past kMuyEstables every other frame gets here: every phase in turn all the same.
+    const uint64_t turno = fotograma_ + (e.datos >> 6);
+    const uint32_t fase = uint32_t((e.estables >= kMuyEstables ? turno >> 1 : turno) % kFases);
     uint64_t leidos = 0;
     const bool muestra_igual = HuellaFase(datos, bytes, fase, leidos) == e.fases[fase];
     estadisticas_.bytes_huella += leidos;
@@ -231,6 +265,9 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
         estadisticas_.muestreos <= kMuestrasGuardia || estadisticas_.muestreos % kAuditoria == 0;
     if (muestra_igual && !auditar) {
       e.cambios = 0;
+      if (e.estables < kMuyEstables && ++e.estables == kMuyEstables) {
+        e.extremos = Extremos(datos, bytes);
+      }
       ++estadisticas_.aciertos;
       estadisticas_.bytes_aciertos += bytes;
       return {&e, gpu_ + e.offset, e.vmin, e.vmax};
@@ -271,7 +308,11 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
       std::copy(fases, fases + kFases, e.fases);
     }
     e.cambios = 0;
-    ++e.estables;
+    if (con_fases) {
+      e.estables += e.estables < kMuyEstables - 1;  // the last step is a sample's, which keeps its ends (extremos)
+    } else if (e.estables < kMuyEstables && ++e.estables == kMuyEstables) {
+      e.extremos = Extremos(datos, bytes);
+    }
     if (e.tam) {
       ++estadisticas_.aciertos;
       estadisticas_.bytes_aciertos += bytes;
@@ -398,13 +439,22 @@ void AlmacenGeometria::Desalojar(uint32_t necesarios) {
 }
 
 void AlmacenGeometria::Barrer() {
-  rapida_.fill({});
-  // Entries without a block nobody asked for in a while (the first sightings of one-off ranges).
-  for (auto it = tabla_.begin(); it != tabla_.end();) {
-    if (!it->second.tam && it->second.fotograma + 256 < fotograma_) {
-      it = tabla_.erase(it);
-    } else {
+  // Entries without a block nobody asked for in a while (the first sightings of one-off ranges). A 128th of the table a
+  // frame: all of it at once, 48,000 entries and their frees in Halo 3, was a hitch every 128 frames.
+  const size_t cubetas = tabla_.bucket_count();
+  for (size_t n = cubetas / 128 + 1; n; --n) {
+    barrido_ = barrido_ + 1 < cubetas ? barrido_ + 1 : 0;
+    for (auto it = tabla_.begin(barrido_); it != tabla_.end(barrido_);) {
+      const uint64_t clave = it->first;
+      const Entrada* const e = &it->second;
       ++it;
+      if (e->tam || e->fotograma + 256 >= fotograma_) {
+        continue;
+      }
+      if (Rapida& rapida = rapida_[clave & (kRapidas - 1)]; rapida.entrada == e) {
+        rapida = {};
+      }
+      tabla_.erase(clave);
     }
   }
 }

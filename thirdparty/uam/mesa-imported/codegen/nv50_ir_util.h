@@ -23,6 +23,7 @@
 #ifndef __NV50_IR_UTIL_H__
 #define __NV50_IR_UTIL_H__
 
+#include <vector>
 #include <new>
 #include <assert.h>
 #include <stdio.h>
@@ -418,21 +419,19 @@ private:
    unsigned int size;
 };
 
+// The ranges in order in one block of memory, neither touching nor crossing (upstream: a linked list, walked from its
+// head at every step; the biggest shaders of Halo 3 spent a third of their compile there).
 class Interval
 {
 public:
-   Interval() : head(0), tail(0) { }
-   Interval(const Interval&);
-   ~Interval();
-
    bool extend(int, int);
    void insert(const Interval&);
    void unify(Interval&); // clears source interval
-   void clear();
+   void clear() { ranges.clear(); }
 
-   inline int begin() const { return head ? head->bgn : -1; }
-   inline int end() const { checkTail(); return tail ? tail->end : -1; }
-   inline bool isEmpty() const { return !head; }
+   inline int begin() const { return ranges.empty() ? -1 : ranges.front().bgn; }
+   inline int end() const { return ranges.empty() ? -1 : ranges.back().end; }
+   inline bool isEmpty() const { return ranges.empty(); }
    bool overlaps(const Interval&) const;
    bool contains(int pos) const;
 
@@ -441,36 +440,18 @@ public:
 
    void print() const;
 
-   inline void checkTail() const;
-
 private:
-   class Range
+   struct Range
    {
-   public:
-      Range(int a, int b) : next(0), bgn(a), end(b) { }
-
-      Range *next;
+      Range(int a, int b) : bgn(a), end(b) { }
       int bgn;
       int end;
-
-      void coalesce(Range **ptail)
-      {
-         Range *rnn;
-
-         while (next && end >= next->bgn) {
-            assert(bgn <= next->bgn);
-            rnn = next->next;
-            end = MAX2(end, next->end);
-            delete next;
-            next = rnn;
-         }
-         if (!next)
-            *ptail = this;
-      }
    };
+   // the first range that ends at pos or after it / after it
+   std::vector<Range>::const_iterator endingFrom(int pos) const;
+   std::vector<Range>::const_iterator endingAfter(int pos) const;
 
-   Range *head;
-   Range *tail;
+   std::vector<Range> ranges;
 };
 
 class BitSet
@@ -492,6 +473,7 @@ public:
    bool resize(unsigned int nBits); // keep old data, zero additional bits
 
    inline unsigned int getSize() const { return size; }
+   inline uint32_t word(unsigned int w) const { return data[w]; } // the bits [w * 32, w * 32 + 31]
 
    void fill(uint32_t val);
 
@@ -574,16 +556,6 @@ private:
    uint32_t *data;
    unsigned int size;
 };
-
-void Interval::checkTail() const
-{
-#if NV50_DEBUG & NV50_DEBUG_PROG_RA
-   Range *r = head;
-   while (r->next)
-      r = r->next;
-   assert(tail == r);
-#endif
-}
 
 class MemoryPool
 {

@@ -31,6 +31,7 @@
 
 #include <rex/ui/deko3d/compilador.h>
 #include <rex/ui/deko3d/glsl.h>
+#include <rex/x360/deko/export_cpu.h>
 #include <rex/x360/deko/render.h>
 #include <rex/x360/shader_entry.h>
 #include <rex/x360/xenos.h>
@@ -103,6 +104,10 @@ uint32_t PalabraSignos(const uint32_t* fetch) {
                              : (formato >= 24 && formato <= 26) ? 2u  // 16-bit components
                                                                 : 1u; // 8-bit and block formats
   return modos | (ancho << 8) | exponente;
+}
+// The microcode of Halo 3's vehicle glass: static light in two ways, and its cracks.
+constexpr bool EsVidrio(uint64_t microcodigo) {
+  return microcodigo == 0xC3D8751E73A9F1DAull || microcodigo == 0xD59EB2B45CF34C96ull || microcodigo == 0x53AEB87ABAB18BFAull;
 }
 constexpr uint32_t kMaxVerticesPorDibujo = uint32_t(1) << 20;
 
@@ -207,6 +212,32 @@ uint32_t EmpujarDiferencias(DkCmdBuf cmd, DkGpuAddr bloque, uint32_t tam_bloque,
     ++empujes;
     r = f;
   }
+  return empujados;
+}
+
+// The registers whose bit is set in `sucias` (256 of them) and that are below `cubierto` bytes: compared and pushed as
+// above. Leaves the bits empty.
+uint32_t EmpujarSucias(DkCmdBuf cmd, DkGpuAddr bloque, uint32_t tam_bloque, const uint32_t* actual, uint32_t* sombra,
+                       uint64_t* sucias, uint32_t cubierto, uint64_t& empujes) {
+  uint32_t empujados = 0, desde = 0, hasta = 0;  // a run of them, in registers
+  const auto empujar = [&] {
+    const uint32_t fin = std::min(hasta * 16, cubierto);
+    if (desde * 16 < fin) {
+      empujados += EmpujarDiferencias(cmd, bloque, tam_bloque, actual, sombra, desde * 16, fin, empujes);
+    }
+  };
+  for (uint32_t w = 0; w < 4; ++w) {
+    for (uint64_t bits = std::exchange(sucias[w], 0); bits;) {
+      const uint32_t primero = uint32_t(std::countr_zero(bits)), n = uint32_t(std::countr_one(bits >> primero));
+      if (w * 64 + primero != hasta) {
+        empujar();
+        desde = w * 64 + primero;
+      }
+      hasta = w * 64 + primero + n;
+      bits = primero + n < 64 ? bits & (~uint64_t(0) << (primero + n)) : 0;
+    }
+  }
+  empujar();
   return empujados;
 }
 
@@ -837,10 +868,11 @@ uint32_t RenderDk::CalcularEncuadre(const uint32_t* r, uint32_t vte, bool sin_re
 
 bool RenderDk::EmpezarPase(const uint64_t claves[5], uint32_t pitch) {
   TerminarPase();  // the deferred sky belongs to the pass that ends here
+  const bool interfaz = EsPaseInterfaz(claves, pitch);
   std::array<ImagenDk*, 5> imagenes{};
   for (uint32_t i = 0; i < 4; ++i) {
     if (claves[i]) {
-      imagenes[i] = DestinoColor(uint32_t(claves[i] >> 24) & 0xFFF, uint32_t(claves[i] >> 16) & 0xF, pitch);
+      imagenes[i] = DestinoColor(uint32_t(claves[i] >> 24) & 0xFFF, uint32_t(claves[i] >> 16) & 0xF, pitch, false, interfaz);
       if (!imagenes[i]) {
         return Rechazar(40, "no hay destino de color");
       }
@@ -872,7 +904,7 @@ bool RenderDk::EmpezarPase(const uint64_t claves[5], uint32_t pitch) {
     // Only the large ones (Halo 3's menu G-buffer, 2320 samples wide): where shading every sample cost the most. The
     // small 4x passes of the game (effects, 280-600 pixels) stay in sample space.
     for (uint32_t i = 0; i < 5; ++i) {
-      pase_ms |= claves[i] && ((claves[i] >> 20) & 0x3) == 2 && (claves[i] & 0xFFFF) >= 1600;
+      pase_ms |= claves[i] && ((claves[i] >> 20) & 0x3) == 2 && (claves[i] & 0xFFFF) >= 1600 && !imagenes[i]->una_muestra;
     }
     for (uint32_t i = 0; i < 5 && pase_ms; ++i) {
       if (imagenes[i] && !(ms[i] = CompaneraMs(*imagenes[i]))) {
@@ -898,7 +930,7 @@ bool RenderDk::EmpezarPase(const uint64_t claves[5], uint32_t pitch) {
         const bool doble = i < 4 && (formato == 5 || formato == 7 || formato == 15);
         const uint32_t losas = ((uint32_t(claves[i] & 0xFFFF) + 79) / 80) * (doble ? 2 : 1);
         if (!franja_pase_ && losas && fin > base) {
-          limite = std::min(limite, (fin - base) / losas * 16);
+          limite = std::min(limite, Escalar((fin - base) / losas * 16, imagenes[i] ? imagenes[i]->octavos : 8));
         }
       }
       for (uint32_t i = 0; i < 5; ++i) {
@@ -1027,11 +1059,17 @@ bool RenderDk::EmpezarPase(const uint64_t claves[5], uint32_t pitch) {
   g_.pase_serie = serie_imagenes_;
   // A 4x MSAA surface (Dibujar): 2x2 samples a pixel.
   pase_escala_ = 1.0f;
-  for (uint32_t i = 0; i < 5 && !pase_ms; ++i) {  // in the companions the pass is at pixel scale
-    if (claves[i] && ((claves[i] >> 20) & 0x3) == 2) {
+  pase_octavos_ = 8;
+  for (uint32_t i = 0; i < 5; ++i) {
+    if (!claves[i]) {
+      continue;
+    }
+    if (!pase_ms && ((claves[i] >> 20) & 0x3) == 2) {  // in the companions the pass is at pixel scale
       pase_escala_ = 2.0f;
     }
+    pase_octavos_ = imagenes[i]->octavos;  // the same for all: it goes by the pitch
   }
+  pase_escala_ *= float(pase_octavos_) * 0.125f;
   return true;
 }
 
@@ -1131,6 +1169,45 @@ void RenderDk::CerrarFotogramaDeLaGuardiaDelCielo() {
 
 // ---- Shaders
 
+// gpu.deko.escena_octavos under 8. A resolved texture is then smaller than the game thinks, and the helpers that work in
+// texels (the unnormalized coordinates of Halo 3's lighting passes, the bilinear weights) ask the texture for its size:
+// their calls go to versions that take the game's, from the scale in the slot's sign word (bits 16-23, 0 = none). Here and
+// not in the prelude, whose hash stamps every cached shader.
+static constexpr std::string_view kDenorm = "xeno_denorm2D(s", kPesos = "getWeights2D(s";
+static size_t PrincipioDeMain(std::string_view glsl) { return glsl.find("void main()"); }
+static bool LeeEnTexeles(std::string_view glsl) {
+  const size_t m = PrincipioDeMain(glsl);
+  return m != std::string_view::npos &&
+         (glsl.find(kDenorm, m) != std::string_view::npos || glsl.find(kPesos, m) != std::string_view::npos);
+}
+static void TexelesDelJuego(std::string& glsl) {
+  const size_t m = PrincipioDeMain(glsl);
+  if (m == std::string::npos) {
+    return;
+  }
+  // xeno_denorm2D(s10_Texture2DDescriptorIndex, uv) -> xeno_denorm2D_juego(10, s10_Texture2DDescriptorIndex, uv)
+  for (size_t at = glsl.find(kDenorm, m); at != std::string::npos; at = glsl.find(kDenorm, at + 1)) {
+    const size_t numero = at + kDenorm.size();
+    size_t fin = numero;
+    while (fin < glsl.size() && glsl[fin] >= '0' && glsl[fin] <= '9') ++fin;
+    glsl.replace(at, kDenorm.size(), "xeno_denorm2D_juego(" + glsl.substr(numero, fin - numero) + ", s");
+  }
+  for (size_t at = glsl.find(kPesos, m); at != std::string::npos; at = glsl.find(kPesos, at + 1)) {
+    glsl.replace(at, kPesos.size(), "getWeights2D_juego(s");
+  }
+  glsl.insert(m,
+              "vec2 xeno_tamano_juego(sampler2D t, int s) {\n"
+              "  uint k = (NFSMW_COMPARTIDA_UINT(512 + (s & 31) * 4) >> 16) & 0xFFu;\n"
+              "  vec2 v = vec2(textureSize(t, 0));\n"
+              "  return k != 0u ? v * (8.0 / float(k)) : v;\n"
+              "}\n"
+              "vec2 xeno_denorm2D_juego(int s, sampler2D t, vec2 uv) { return uv / xeno_tamano_juego(t, s); }\n"
+              "vec4 getWeights2D_juego(sampler2D t, int s, vec2 uv, vec2 offset, vec2 invSize) {\n"
+              "  vec2 f = fract(uv * xeno_tamano_juego(t, s) + offset - 0.5);\n"
+              "  return vec4(isnan(uv.x) ? 0.0 : f.x, isnan(uv.y) ? 0.0 : f.y, 0.0, 0.0);\n"
+              "}\n");
+}
+
 // deko_diagnostico_magenta: main becomes xeno_main_original, and a new main runs it and then writes opaque magenta to
 // every `layout(location = N) out vec4` the text declares (SPIRV-Cross's and the translator's alike).
 static void PintarMagenta(std::string& glsl) {
@@ -1153,7 +1230,14 @@ static void PintarMagenta(std::string& glsl) {
 }
 
 RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
-  InfoShader& info = info_shaders_[&entrada];
+  if (entrada.renderizador.dueno == &entrada) {
+    InfoShader& conocida = *static_cast<InfoShader*>(entrada.renderizador.datos);
+    if (conocida.interpoladores_listos) {
+      return conocida;
+    }
+  }
+  InfoShader& info = info_shaders_[&entrada];  // it stays where it is
+  entrada.renderizador = {&entrada, &info};
   if (!entrada.glsl.empty()) {
     // Translated at run time: the text says what it reads, and its hash is the DKSH cache key.
     if (!info.interpoladores_listos) {
@@ -1204,6 +1288,7 @@ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
       }
       info.exporta = entrada.vertices && entrada.glsl.find("xeEscritos |=") != std::string::npos;
       info.exporta_cruda = info.exporta && entrada.glsl.find("xeno_memexport_crudo(") != std::string::npos;
+      info.exporta_oculta = entrada.vertices && !info.exporta && EscribeMemoria(entrada.microcodigo);
       info.interpoladores_listos = true;
     }
     return info;
@@ -1251,20 +1336,37 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
   const bool de_texto = !entrada.glsl.empty();
   const uint32_t variante = entrada.vertices ? (de_texto ? kTodasLasSalidas : salidas) : variante_ps;
   static const bool magenta = rex::x360::GetDekoSettings().diagnostico_magenta.Get();
+  // With the scene drawn smaller: the pixel shaders that give coordinates in texels are another code (another key).
+  bool en_texeles = false;
   auto a_glsl = [&](std::span<const uint32_t> spv, uint32_t v) {
     deko::GlslDeko g =
         de_texto ? deko::GlslDeTraductor(entrada.glsl, entrada.vertices, espec, firmadas) : deko::SpirvAGlsl(spv, espec, v);
     if (magenta && !entrada.vertices) {
       PintarMagenta(g.glsl);
     }
+    if (en_texeles) {
+      TexelesDelJuego(g.glsl);
+    }
     return g;
   };
+  for (const InfoShader::Ultimo& u : info.ultimos) {
+    if (u.shader && u.especializacion == espec && u.variante == variante && u.firmadas == firmadas) {
+      return u.shader;
+    }
+  }
   const ClaveCargado clave{&entrada, espec, variante, firmadas};
   if (const auto it = cargados_.find(clave); it != cargados_.end()) {
+    if (it->second) {
+      info.ultimos[info.siguiente_ultimo++ % std::size(info.ultimos)] = {espec, variante, firmadas, it->second.get()};
+    }
     return it->second.get();
   }
+  // Not when the scene starts at its own size: these shaders then keep their entries in a shader pack.
+  static const bool escalada = rex::x360::GetDekoSettings().escena_octavos.Get() != 8;
+  en_texeles = escalada && !entrada.vertices && de_texto && LeeEnTexeles(entrada.glsl);
   // The magenta diagnostic compiles other code: another key, so the cache never mixes the two.
-  const uint64_t huella = magenta && !entrada.vertices ? info.huella ^ 0xD1A6D1A6D1A6D1A6ull : info.huella;
+  const uint64_t huella = (magenta && !entrada.vertices ? info.huella ^ 0xD1A6D1A6D1A6D1A6ull : info.huella) ^
+                          (en_texeles ? 0x7E8E17E8E17E8E1Full : 0ull);
   // The slots with sign code are other code too (0, none, changes nothing).
   const deko::CacheDksh::Clave clave_cache{huella ^ (firmadas * 0x9E3779B97F4A7C15ull), espec, variante};
   char nombre[64];
@@ -1470,11 +1572,15 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   }
   const uint64_t inicio_ns = deko::AhoraNs();
   const uint64_t espera_inicio_ns = nucleo_.NsEsperandoValla();  // waits for the GPU are not recording time
-  // Stage times (ns_etapas_), without the waits for the GPU that may happen inside a stage.
+  // Stage times (ns_etapas_), without the waits for the GPU that may happen inside a stage. One draw in kMedirCada, counted
+  // that many times: reading the counter a dozen times a draw was itself a cost of every draw.
+  constexpr uint32_t kMedirCada = 16;
+  const bool medir = dibujos_vistos_++ % kMedirCada == 0;
   uint64_t marca_etapa = inicio_ns, espera_etapa = espera_inicio_ns;
   auto cortar_etapa = [&](uint32_t etapa) {
+    if (!medir) return;
     const uint64_t ahora = deko::AhoraNs(), espera = nucleo_.NsEsperandoValla();
-    ns_etapas_[etapa] += (ahora - marca_etapa) - (espera - espera_etapa);
+    ns_etapas_[etapa] += ((ahora - marca_etapa) - (espera - espera_etapa)) * kMedirCada;
     marca_etapa = ahora;
     espera_etapa = espera;
   };
@@ -1562,7 +1668,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
                       r[uint32_t(rex::xenos::Register::RB_DEPTHCONTROL)]);
         }
       }
-      static const bool con_parches = rex::x360::GetDekoSettings().parches.Get();
+      const bool con_parches = rex::x360::GetDekoSettings().parches.Get();  // it can change while playing
       if (!con_parches || tipo != uint32_t(xenos::PrimitiveType::kTrianglePatch) || !indices32 || cuenta < 3 ||
           fuente != uint32_t(xenos::SourceSelect::kDMA) ||
           (r[uint32_t(rex::xenos::Register::VGT_HOS_CNTL)] & 0x3) != uint32_t(xenos::TessellationMode::kAdaptive)) {
@@ -1578,9 +1684,12 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   const bool sin_recorte = (r[uint32_t(rex::xenos::Register::PA_CL_CLIP_CNTL)] >> 16) & 0x1;
   const uint32_t modo_sc = r[uint32_t(rex::xenos::Register::PA_SU_SC_MODE_CNTL)];
   // A vertex shader that writes memory (memory export: Halo 3's particles): drawn even when it paints nothing.
-  bool exporta = InfoDe(*p.vs).exporta && export_bloque_;
+  InfoShader& info_vs = InfoDe(*p.vs);  // looked up once: a draw asked for it four times
+  const bool con_exportacion =
+      (info_vs.exporta || info_vs.exporta_oculta) && rex::x360::GetDekoSettings().exportacion_memoria.Get();
+  bool exporta = con_exportacion && info_vs.exporta && export_bloque_;
   static const bool export_cpu = rex::x360::GetDekoSettings().export_cpu.Get();
-  if (exporta && export_cpu && fuente == uint32_t(xenos::SourceSelect::kAutoIndex)) {
+  if (con_exportacion && export_cpu && fuente == uint32_t(xenos::SourceSelect::kAutoIndex)) {
     bool pinta = false;
     if (p.franja_y || ExportarEnCpu(p, r[uint32_t(rex::xenos::Register::VGT_INDX_OFFSET)] & 0xFFFFFF, cuenta, pinta)) {
       if (!pinta) {
@@ -1588,6 +1697,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       }
       exporta = false;  // its exports are done: the GPU only paints
     }
+  } else if (con_exportacion && info_vs.exporta_oculta) {
+    Avisar(44, "shader que solo exporta en la CPU, dibujado con indices: sus escrituras se pierden");
   }
   if (!exportadas_texturas_.empty()) {
     AvisarTexturasExportadas();
@@ -1658,7 +1769,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       const bool deja_rastro =
           !alfa_nunca && ((((control_profundidad >> 1) & 0x1) && ((control_profundidad >> 2) & 0x1)) ||
                           (control_profundidad & 0x1));
-      if (!deja_rastro && !exporta) {
+      if (!deja_rastro && !exporta && !consulta_abierta_) {
         return true;
       }
     }
@@ -1852,7 +1963,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // and nothing about textures changed since (same work, same texture generation, every answer still valid, no
   // read of the cars' shadow texture, whose reads feed the shadow minimum's guard).
   bool texturas_reusadas = false;
-  if (ps && texturas_previas_.ps == ps && texturas_previas_.trabajo == trabajo_ &&
+  const bool interfaz = EsPaseInterfaz(claves, pitch);
+  if (ps && texturas_previas_.ps == ps && texturas_previas_.interfaz == interfaz && texturas_previas_.trabajo == trabajo_ &&
       texturas_previas_.generacion == generacion_texturas_ && fotograma_ <= texturas_previas_.valido_hasta &&
       !texturas_previas_.toca_coches && texturas_previas_.dir_coches == dir_coches) {
     bool iguales = true;
@@ -1896,6 +2008,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         cache.valido_hasta = valido_hasta;
         cache.sampler = SamplerDe(fetch, puntual);
         cache.ranura = ranura;
+        cache.flotante = flotante_preparada_;
+        cache.octavos = octavos_preparados_;
         cache.ancho = ancho;
         cache.alto = alto;
         cache.fotograma = fotograma_;
@@ -1905,7 +2019,16 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         std::memcpy(cache.fetch.data(), fetch, sizeof(cache.fetch));
       }
       valido_minimo = std::min(valido_minimo, cache.valido_hasta);
-      const DkResHandle h = dkMakeTextureHandle(cache.ranura, cache.sampler);
+      uint32_t indice_sampler = cache.sampler;
+      if (interfaz && cache.octavos != 8 && (fetch[1] & 0x3F) != uint32_t(xenos::TextureFormat::k_24_8) &&
+          (fetch[1] & 0x3F) != uint32_t(xenos::TextureFormat::k_24_8_FLOAT)) {
+        // The scene, smaller, read into the picture at the game's size: a texel for a pixel there may well be unfiltered.
+        uint32_t lineal[6];
+        std::memcpy(lineal, fetch, sizeof(lineal));
+        lineal[3] = (lineal[3] & ~(UINT32_C(0xF) << 19)) | (UINT32_C(0x5) << 19);
+        indice_sampler = SamplerDe(lineal, false);
+      }
+      const DkResHandle h = dkMakeTextureHandle(cache.ranura, indice_sampler);
       if (!tex0_ancho) {
         tex0_ancho = cache.ancho;
         tex0_alto = cache.alto;
@@ -1938,16 +2061,26 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         std::memcpy(compartidas + kPalabraInvTamano + sampler.registro * 2, inv, sizeof(inv));
       }
       if (sampler.registro < 32) {
-        compartidas[kPalabraSignos + sampler.registro] = PalabraSignos(fetch);
+        // A resolved texture kept as float holds the signed value itself: nothing to reinterpret (bits 8-9).
+        compartidas[kPalabraSignos + sampler.registro] = PalabraSignos(fetch) & (cache.flotante ? ~uint32_t(0x300) : ~0u);
+        if (cache.octavos != 8) {
+          compartidas[kPalabraSignos + sampler.registro] |= cache.octavos << 16;  // for TexelesDelJuego
+        }
       }
     }
     texturas_previas_.ps = ps;
+    texturas_previas_.interfaz = interfaz;
     texturas_previas_.trabajo = trabajo_;
     texturas_previas_.generacion = generacion_texturas_;
     texturas_previas_.valido_hasta = valido_minimo;
     texturas_previas_.toca_coches = toca_coches || sombra_minimo_dibujo;
     texturas_previas_.dir_coches = dir_coches;
-    std::memcpy(texturas_previas_.fetch.data(), r + kRegFetch, sizeof(uint32_t) * 192);
+    for (const SamplerShader& sampler : ps->samplers) {  // what the next draw compares
+      if (sampler.registro < 32) {
+        std::memcpy(texturas_previas_.fetch.data() + sampler.registro * 6, r + kRegFetch + uint32_t(sampler.registro) * 6,
+                    sizeof(uint32_t) * 6);
+      }
+    }
     texturas_previas_.texturas = texturas;
     texturas_previas_.n_texturas = n_texturas;
     std::memcpy(texturas_previas_.inversos.data(), compartidas + kPalabraInvTamano, sizeof(texturas_previas_.inversos));
@@ -2021,17 +2154,18 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
 
   cortar_etapa(1);
   // Diagnostic: the state stage split in six (ns_sub_estado_), waits for the GPU included.
-  uint64_t marca_sub = deko::AhoraNs();
+  uint64_t marca_sub = medir ? deko::AhoraNs() : 0;
   auto cortar_sub = [&](uint32_t i) {
+    if (!medir) return;
     const uint64_t ahora = deko::AhoraNs();
-    ns_sub_estado_[i] += ahora - marca_sub;
+    ns_sub_estado_[i] += (ahora - marca_sub) * kMedirCada;
     marca_sub = ahora;
   };
   // --- The vertex shader first where it may read its vertices as hardware attributes: which one is loaded says how its
   // buffers are bound
   static const bool atributos_activos = rex::x360::GetDekoSettings().vertices_por_atributos.Get();
   static const bool inv_tamano = rex::x360::GetDekoSettings().inv_tamano_tex.Get();
-  InfoShader& info_vs = InfoDe(*p.vs);
+  InfoShader* const info_ps = ps ? &InfoDe(*ps) : nullptr;
   const DkShader* vs = nullptr;
   bool por_atributos = false;
   if (atributos_activos && info_vs.por_atributos && !parche && !exporta) {
@@ -2066,12 +2200,10 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     if (!e) {
       continue;
     }
-    const InfoShader& info = InfoDe(*e);
+    const InfoShader& info = e == p.vs ? info_vs : *info_ps;
     bloque_halo |= (info.ubos >> 3) & 0x1;
-    for (uint32_t b = 0; b < 16; ++b) {
-      if (!((info.buffers >> b) & 0x1)) {
-        continue;
-      }
+    for (uint32_t quedan = info.buffers & 0xFFFF; quedan; quedan &= quedan - 1) {
+      const uint32_t b = uint32_t(std::countr_zero(quedan));
       const uint32_t slot = info.slots_vf[b];
       const uint32_t d0 = r[kRegFetch + slot * 2], d1 = r[kRegFetch + slot * 2 + 1];
       uint32_t bytes = ((d1 >> 2) & 0xFFFFFF) * 4;
@@ -2175,13 +2307,18 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     }
     enlazar(s.gpu);
   }
-  if (bloque_halo) {
+  if (bloque_halo && g_.booleanos_trabajo == trabajo_ &&
+      std::memcmp(booleanos_ligados_.data(), r + kRegBooleanos, sizeof(booleanos_ligados_)) == 0) {
+    ++booleanos_reusados_;  // the block bound by an earlier draw holds the same
+  } else if (bloque_halo) {
     // 256 booleans (8 words at 0x4900) then the 32 loop constants (0x4908): halo3_shader_common.h's block.
     const deko::Subida s = nucleo_.Reservar(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
     if (!s) {
       return Rechazar(13, "sin sitio en el anillo de subida");
     }
-    std::memcpy(s.cpu, r + kRegBooleanos, 40 * sizeof(uint32_t));
+    std::memcpy(s.cpu, r + kRegBooleanos, sizeof(booleanos_ligados_));
+    std::memcpy(booleanos_ligados_.data(), r + kRegBooleanos, sizeof(booleanos_ligados_));
+    g_.booleanos_trabajo = trabajo_;
     dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 3, s.gpu, DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 3, s.gpu, DK_UNIFORM_BUF_ALIGNMENT);
   }
@@ -2337,17 +2474,20 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       if (sampler.registro < 32 && (compartidas[kPalabraSignos + sampler.registro] & 0xFF)) {
         firmadas |= 1u << sampler.registro;
       }
-      if (sampler.registro < 32 && (compartidas[kPalabraSignos + sampler.registro] >> 10)) {
+      if (sampler.registro < 32 && ((compartidas[kPalabraSignos + sampler.registro] >> 10) & 0x3F)) {
         firmadas |= uint64_t(1) << (32 + sampler.registro);
       }
     }
     if (firmadas) {
       ++dibujos_con_signo_;
       // Each shader and set of slots once, to know which other versions would pay.
-      static std::unordered_map<uint64_t, bool> vistas;
-      if (vistas.size() < 2000 &&
-          vistas.emplace(XXH3_64bits_withSeed(&firmadas, sizeof(firmadas), InfoDe(*ps).huella), true).second) {
-        REXLOG_CAT_INFO(rex::log::deko, "[deko3d] texturas con signo o exponente: PS {:016X} ranuras {:016X}", InfoDe(*ps).huella, firmadas);
+      if (info_ps->firmadas_anotadas != firmadas) {
+        info_ps->firmadas_anotadas = firmadas;
+        static std::unordered_map<uint64_t, bool> vistas;
+        if (vistas.size() < 2000 &&
+            vistas.emplace(XXH3_64bits_withSeed(&firmadas, sizeof(firmadas), info_ps->huella), true).second) {
+          REXLOG_CAT_INFO(rex::log::deko, "[deko3d] texturas con signo o exponente: PS {:016X} ranuras {:016X}", info_ps->huella, firmadas);
+        }
       }
     } else {
       ++dibujos_sin_signo_;
@@ -2361,9 +2501,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // nfsmw_nativo_z_temprana, the Vulkan path's rule: a pixel shader that can discard (alpha test or its own kill)
   // makes the GPU shade before testing depth, which only matters if the draw writes depth or stencil. When it only
   // tests depth, testing first is exact and hidden fragments are not shaded. Not for the bright pass and the
-  // composite (full-screen, no depth). Game occlusion queries are not measured by this backend, so there is no
-  // count to protect.
-  if (ps && claves[4] && mascaras && rex::x360::GetDekoSettings().z_temprana.Get()) {
+  // composite (full-screen, no depth). Not in an occlusion query: its samples are counted after the discards.
+  if (ps && claves[4] && mascaras && !consulta_abierta_ && rex::x360::GetDekoSettings().z_temprana.Get()) {
     const bool prueba_z = (control_profundidad >> 1) & 0x1;
     const bool escribe_z = prueba_z && ((control_profundidad >> 2) & 0x1);
     const bool ps_escribe_z = ps->salidas & 0x10;
@@ -2398,13 +2537,14 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   compartidas[161] = 0;
   compartidas[162] = 0;
   if (exporta) {
-    ReservarExportacion(r, con_indices ? n_indices : cuenta, InfoDe(*p.vs).exporta_cruda, compartidas[161], compartidas[162]);
+    ReservarExportacion(r, con_indices ? n_indices : cuenta, info_vs.exporta_cruda, compartidas[161], compartidas[162]);
   }
   // Byte 640: host pixels per guest pixel along each axis (2 on a 4x MSAA target, drawn in sample space): the
   // translated pixel shaders' screen position (param_gen) is the guest pixel's.
   std::memcpy(&compartidas[160], &pase_escala_, sizeof(pase_escala_));
   if (ps) {
-    AnotarPlano(p, r, *ps, tipo, con_indices ? n_indices : cuenta, vmin, claves, viewport, ndc);
+    static const bool anotar = rex::x360::GetDekoSettings().anotar_planos.Get();
+    if (anotar) AnotarPlano(p, r, *ps, tipo, con_indices ? n_indices : cuenta, vmin, claves, viewport, ndc);
   }
   // Byte 492: the translated vertex shaders remap z from -w..w to 0..w when it is 1.0. Kept at 0: the depth is ZOFFSET +
   // ZSCALE * z in either clip space (CalcularEncuadre).
@@ -2416,7 +2556,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   static constexpr uint32_t kInfoColorSesgo[4] = {uint32_t(rex::xenos::Register::RB_COLOR_INFO), uint32_t(rex::xenos::Register::RB_COLOR1_INFO),
                                                   uint32_t(rex::xenos::Register::RB_COLOR2_INFO), uint32_t(rex::xenos::Register::RB_COLOR3_INFO)};
   for (uint32_t i = 0; i < 4; ++i) {
-    const float factor = std::ldexp(1.0f, int32_t(r[kInfoColorSesgo[i]] << 6) >> 26);
+    const float factor = std::bit_cast<float>(uint32_t(127 + (int32_t(r[kInfoColorSesgo[i]] << 6) >> 26)) << 23);  // 2^-32..2^31
     std::memcpy(&compartidas[124 + i], &factor, sizeof(factor));
   }
 
@@ -2461,7 +2601,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // --- Shaders
   if (!vs) {
     const uint32_t especializacion_vs = (especializacion & ~deko::kSpecParche) | (parche ? deko::kSpecParche : 0u);
-    vs = ShaderDe(*p.vs, especializacion_vs, ps ? InfoDe(*ps).interpoladores : 0u);
+    vs = ShaderDe(*p.vs, especializacion_vs, ps ? info_ps->interpoladores : 0u);
   }
   const DkShader* fs = ps ? ShaderDe(*ps, especializacion, 0, variante_ps, firmadas_ps) : (fs_vacio_valido_ ? &fs_vacio_ : nullptr);
   if (!vs || !fs) {
@@ -2757,26 +2897,19 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       bloque_ps_generacion_ = p.generacion_constantes_ps;
       bloque_vs_cubierto_ = kUboBytesVs;
       bloque_ps_cubierto_ = kUboBytesPs;
-      if (uint32_t* s = p.sucio_constantes) {  // everything is in sync now
-        s[0] = s[2] = 256;
-        s[1] = s[3] = 0;
+      if (p.sucio_constantes) {  // everything is in sync now
+        std::fill_n(p.sucio_constantes, 8, uint64_t(0));
       }
     } else {
-      // What changed since what was pushed, within what this draw's shaders read. With the sink's dirty range only
+      // What changed since what was pushed, within what this draw's shaders read. With the sink's dirty bits only
       // the registers written since are compared inside what is already pushed (the rest of it still equals the
-      // registers); without it, everything the shader reads.
-      uint32_t* const sucio = p.sucio_constantes;
+      // registers); without them, everything the shader reads.
+      uint64_t* const sucio = p.sucio_constantes;
       if (bloque_vs_generacion_ != p.generacion_constantes_vs) {
         bloque_vs_generacion_ = p.generacion_constantes_vs;
         if (sucio) {
-          const uint32_t desde = std::min(sucio[0] * 16, bloque_vs_cubierto_);
-          const uint32_t hasta = std::min(sucio[1] * 16, bloque_vs_cubierto_);
-          if (desde < hasta) {
-            registros_empujados_ += EmpujarDiferencias(cmd, bloque_vs_, kUboBytesVs, r + kRegConstantesVs,
-                                                       sombra_vs_.data(), desde, hasta, empujes_);
-          }
-          sucio[0] = 256;
-          sucio[1] = 0;
+          registros_empujados_ += EmpujarSucias(cmd, bloque_vs_, kUboBytesVs, r + kRegConstantesVs, sombra_vs_.data(),
+                                                sucio, bloque_vs_cubierto_, empujes_);
         } else {
           bloque_vs_cubierto_ = 0;
         }
@@ -2790,14 +2923,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         if (bloque_ps_generacion_ != p.generacion_constantes_ps) {
           bloque_ps_generacion_ = p.generacion_constantes_ps;
           if (sucio) {
-            const uint32_t desde = std::min(sucio[2] * 16, bloque_ps_cubierto_);
-            const uint32_t hasta = std::min(sucio[3] * 16, bloque_ps_cubierto_);
-            if (desde < hasta) {
-              registros_empujados_ += EmpujarDiferencias(cmd, bloque_ps_, kUboBytesPs, r + kRegConstantesPs,
-                                                         sombra_ps_.data(), desde, hasta, empujes_);
-            }
-            sucio[2] = 256;
-            sucio[3] = 0;
+            registros_empujados_ += EmpujarSucias(cmd, bloque_ps_, kUboBytesPs, r + kRegConstantesPs, sombra_ps_.data(),
+                                                  sucio + 4, bloque_ps_cubierto_, empujes_);
           } else {
             bloque_ps_cubierto_ = 0;
           }
@@ -2906,13 +3033,21 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     // empty 1x1 textures (3), and writing only target 0 (4): which part of its cost is the sampling, the texture
     // reads or the outputs.
     const uint32_t elementos = con_indices ? n_indices : cuenta;
-    if (volcando_captura_) {
+    // Halo 3's vehicle glass (the Warthog's, the Pelican's, and its cracks), which must be added to what is behind: the
+    // state of its first draws, and of one every ten seconds or so, goes to the log with every constant it reads.
+    const bool es_vidrio = ps && EsVidrio(ps->huella);
+    if (es_vidrio) {
+      g_vidrio_dibujado.store(true, std::memory_order_relaxed);
+    }
+    const bool vidrio = es_vidrio && rex::x360::GetDekoSettings().anotar_planos.Get() && vidrios_anotados_ < 60 && (vidrios_anotados_ < 12 || fotograma_ >= vidrio_siguiente_);
+    if (volcando_captura_ || vidrio) {
       std::string linea = std::format(
           "  d PS n{} VS n{} pase {}x{} vp {:.0f},{:.0f} {:.0f}x{:.0f} prim {} elem {} mezcla {:08X} color {:08X} ref {:.3f} "
-          "mascaras {:04X} z {:08X}",
+          "mascaras {:04X} z {:08X} mezcla1 {:08X} booleanos {:08X} microcodigo {:016X}",
           ps ? ps->numero : 9999u, p.vs ? p.vs->numero : 9999u, g_.pase_ancho, g_.pase_alto, viewport[0], viewport[1],
           viewport[2], viewport[3], uint32_t(primitiva), elementos, r[uint32_t(rex::xenos::Register::RB_BLENDCONTROL0)],
-          r[uint32_t(rex::xenos::Register::RB_COLORCONTROL)], Flotante(r[uint32_t(rex::xenos::Register::RB_ALPHA_REF)]), mascaras, control_profundidad);
+          r[uint32_t(rex::xenos::Register::RB_COLORCONTROL)], Flotante(r[uint32_t(rex::xenos::Register::RB_ALPHA_REF)]), mascaras, control_profundidad,
+          r[uint32_t(rex::xenos::Register::RB_BLENDCONTROL1)], r[kRegBooleanos + 4], ps ? ps->huella : 0);
       if (ps) {
         for (const SamplerShader& sampler : ps->samplers) {
           if (sampler.registro < 16) {
@@ -2970,9 +3105,35 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
           }
         }
       }
-      volcado_dibujos_.push_back(std::move(linea));
-      if (volcado_dibujos_.size() > 2500) {
-        volcado_dibujos_.pop_front();
+      // See-through draws that reflect a cube map, whole: what is needed to run the same shader again elsewhere.
+      if (vidrio || (ps && (r[uint32_t(rex::xenos::Register::RB_BLENDCONTROL0)] & 0x1FFF) != 1 &&
+                     std::ranges::any_of(ps->samplers, [](const SamplerShader& s) { return s.tipo == 9 || s.tipo == 14; }))) {
+        linea += std::format(" tijera={},{},{}x{} enlazado={:X}/{:X}", tijera.x, tijera.y, tijera.width, tijera.height,
+                             uint32_t(g_.color.blendEnableMask), uint32_t(g_.mascaras.masks));
+        for (const SamplerShader& sampler : ps->samplers) {
+          if (sampler.registro < 32) {
+            const uint32_t* f = r + kRegFetch + uint32_t(sampler.registro) * 6;
+            linea += std::format(" f{}={:08X},{:08X},{:08X},{:08X},{:08X},{:08X}", sampler.registro, f[0], f[1], f[2], f[3], f[4], f[5]);
+          }
+        }
+        for (uint32_t c = 0; c < 256; ++c) {
+          float v[4];
+          std::memcpy(v, r + kRegConstantesPs + c * 4, sizeof(v));
+          if (v[0] != 0.0f || v[1] != 0.0f || v[2] != 0.0f || v[3] != 0.0f) {
+            linea += std::format(" k{}={:.5g},{:.5g},{:.5g},{:.5g}", c, v[0], v[1], v[2], v[3]);
+          }
+        }
+      }
+      if (vidrio) {
+        ++vidrios_anotados_;
+        vidrio_siguiente_ = fotograma_ + 250;
+        REXLOG_CAT_INFO(rex::log::deko, "[deko3d] vidrio, fotograma {}:{}", fotograma_, linea);
+      }
+      if (volcando_captura_) {
+        volcado_dibujos_.push_back(std::move(linea));
+        if (volcado_dibujos_.size() > 2500) {
+          volcado_dibujos_.pop_front();
+        }
       }
     }
     const bool variantes = repetir && n_texturas && elementos <= 6 && rex::x360::GetDekoSettings().perfil_variantes.Get();
@@ -2991,6 +3152,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     // nfsmw_dk_perfil_barrera: the first draw of each pass (and every copy of the tests) is timed after the GPU has
     // finished everything before it, so no earlier work (a copy, a clear, a wait) is counted as the draw's.
     const bool barrera = marcar && (dibujos_en_pase_ == 0) && rex::x360::GetDekoSettings().perfil_barrera.Get();
+    const bool contando = consulta_abierta_ && MarcarOclusion();
     for (uint32_t k = 0; k < n_veces; ++k) {
       const uint32_t vez = veces[k];
       const DkGpuAddr marca_vez = perfil_gpu_ + DkGpuAddr(perfil_marcas_.size()) * 32;
@@ -3038,6 +3200,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       } else if (vez == 4) {
         dkCmdBufBindColorWriteState(cmd, &g_.mascaras);
       }
+    }
+    if (contando) {
+      CerrarMarcaOclusion();
     }
     // The first variant draw of a shader: its pixel constants 0-16 once (the downsample's tap offsets).
     if (variantes && ps && constantes_registradas_.insert(fs).second) {

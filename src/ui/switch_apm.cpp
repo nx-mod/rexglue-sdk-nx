@@ -52,6 +52,7 @@
  */
 
 #include "rex/ui/switch_apm.h"
+#include "rex/ui/relojes_consola.h"
 
 #if REX_PLATFORM_SWITCH
 
@@ -64,6 +65,7 @@ namespace {
 
 std::atomic<int> g_pedido{0};
 std::atomic<bool> g_hecho{false};
+std::atomic<uint32_t> g_config_original{0};  // 0 = nothing to put back
 /*
  * The escape hatch. By default no configuration that raises the RAM clock is accepted, even if that
  * means staying with the low GPU clock. If the firmware turned out not to have the "high GPU +
@@ -81,6 +83,8 @@ std::atomic<int> g_tics_emc{0};
 std::atomic<int> g_correcciones_emc{0};
 std::atomic<bool> g_aviso_emc{false};
 std::atomic<bool> g_rendido_emc{false};
+// Set while the system's loading boost is on: that mode has its own memory clock, which is not the watchdog's business.
+std::atomic<bool> g_pausa_emc{false};
 
 /*
  * How often the watchdog looks. For the first kTicsSeguidos ticks (one second each) it always looks,
@@ -112,32 +116,12 @@ constexpr int kSondeoPasos = 10;  // 10 x 150 ms = 1,5 s
 constexpr u32 kMargenHz = 20000000u;  // 20 MHz: 1597.5 and 1331.2 are nowhere near each other
 
 /*
- * Real hardware clocks, in Hz. Returns false if clkrst is not available. It is opened and closed on
- * every call on purpose: this runs only a few times per session.
+ * Real hardware clocks, in Hz. Returns false if they are not available.
  */
 bool LeerRelojes(u32& gpu_hz, u32& emc_hz) {
-  gpu_hz = 0;
-  emc_hz = 0;
-  if (R_FAILED(clkrstInitialize())) {
-    return false;
-  }
-  bool ok = true;
-  ClkrstSession ses_gpu{};
-  ClkrstSession ses_emc{};
-  if (R_SUCCEEDED(clkrstOpenSession(&ses_gpu, PcvModuleId_GPU, 3))) {
-    if (R_FAILED(clkrstGetClockRate(&ses_gpu, &gpu_hz))) ok = false;
-    clkrstCloseSession(&ses_gpu);
-  } else {
-    ok = false;
-  }
-  if (R_SUCCEEDED(clkrstOpenSession(&ses_emc, PcvModuleId_EMC, 3))) {
-    if (R_FAILED(clkrstGetClockRate(&ses_emc, &emc_hz))) ok = false;
-    clkrstCloseSession(&ses_emc);
-  } else {
-    ok = false;
-  }
-  clkrstExit();
-  return ok;
+  namespace consola = rex::ui::relojes_consola;
+  const bool gpu = consola::Leer(consola::Modulo::kGpu, gpu_hz);
+  return consola::Leer(consola::Modulo::kMemoria, emc_hz) && gpu;
 }
 
 /*
@@ -164,16 +148,7 @@ bool MemoriaQuietaDurante(u32 emc0, u32& gpu, u32& emc) {
  * already changed: that is checked later, which is exactly the lesson of the first attempt).
  */
 bool FijarMemoria(u32 hz) {
-  bool ok = false;
-  if (R_SUCCEEDED(clkrstInitialize())) {
-    ClkrstSession ses{};
-    if (R_SUCCEEDED(clkrstOpenSession(&ses, PcvModuleId_EMC, 3))) {
-      ok = R_SUCCEEDED(clkrstSetClockRate(&ses, hz));
-      clkrstCloseSession(&ses);
-    }
-    clkrstExit();
-  }
-  return ok;
+  return rex::ui::relojes_consola::Fijar(rex::ui::relojes_consola::Modulo::kMemoria, hz);
 }
 
 struct Candidata {
@@ -213,9 +188,13 @@ extern "C" void RexSwitchApmPermitirRam1600(int permitir) {
   g_permitir_ram_1600.store(permitir != 0, std::memory_order_relaxed);
 }
 
+extern "C" void RexSwitchApmPausarVigilancia(int pausa) {
+  g_pausa_emc.store(pausa != 0, std::memory_order_relaxed);
+}
+
 extern "C" void RexSwitchApmAplicar(void) {
   const int mhz = g_pedido.load(std::memory_order_relaxed);
-  if (mhz <= 0 || g_hecho.exchange(true)) {
+  if (mhz <= 0 || g_hecho.load(std::memory_order_acquire)) {
     return;
   }
 
@@ -225,7 +204,11 @@ extern "C" void RexSwitchApmAplicar(void) {
     return;
   }
   if (modo != ApmPerformanceMode_Normal) {
+    // Not done yet: a game started in the dock asks once it is taken out of it (the caller tries again).
     std::fprintf(stderr, "[apm] la consola esta en sobremesa (modo %d): no se pide nada\n", int(modo));
+    return;
+  }
+  if (g_hecho.exchange(true)) {
     return;
   }
 
@@ -276,6 +259,7 @@ extern "C" void RexSwitchApmAplicar(void) {
        * on a mode change or when waking from sleep.
        */
       g_emc_original.store(emc0, std::memory_order_relaxed);
+      g_config_original.store(hay_original ? config_original : 0, std::memory_order_relaxed);
       std::fprintf(stderr,
                    "[apm] PUESTA la configuracion 0x%08X (tabla: GPU %d, EMC %d): GPU %.1f MHz (era "
                    "%.1f) y la memoria se queda en %.1f MHz, comprobada durante %.1f s seguidos; "
@@ -313,9 +297,23 @@ extern "C" void RexSwitchApmAplicar(void) {
   }
 }
 
+extern "C" void RexSwitchApmRestaurar(void) {
+  const uint32_t config = g_config_original.exchange(0);
+  if (!config) {
+    return;
+  }
+  g_emc_original.store(0, std::memory_order_relaxed);
+  const Result r = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, config);
+  std::fprintf(stderr, "[apm] back to the configuration 0x%08X%s\n", config, R_SUCCEEDED(r) ? "" : " (refused)");
+  g_tics_emc.store(0, std::memory_order_relaxed);
+  g_correcciones_emc.store(0, std::memory_order_relaxed);
+  g_rendido_emc.store(false, std::memory_order_relaxed);
+  g_hecho.store(false, std::memory_order_release);
+}
+
 extern "C" void RexSwitchApmVigilar(void) {
   const u32 emc0 = g_emc_original.load(std::memory_order_relaxed);
-  if (emc0 == 0 || g_rendido_emc.load(std::memory_order_relaxed)) {
+  if (emc0 == 0 || g_rendido_emc.load(std::memory_order_relaxed) || g_pausa_emc.load(std::memory_order_relaxed)) {
     return;  // nothing changed, or we already know this firmware does not allow it
   }
 
@@ -350,6 +348,8 @@ extern "C" void RexSwitchApmVigilar(void) {
 #else   // !REX_PLATFORM_SWITCH
 extern "C" void RexSwitchApmPedirGpuMhz(int) {}
 extern "C" void RexSwitchApmPermitirRam1600(int) {}
+extern "C" void RexSwitchApmPausarVigilancia(int) {}
 extern "C" void RexSwitchApmAplicar(void) {}
+extern "C" void RexSwitchApmRestaurar(void) {}
 extern "C" void RexSwitchApmVigilar(void) {}
 #endif  // REX_PLATFORM_SWITCH

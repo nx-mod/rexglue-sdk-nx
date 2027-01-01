@@ -9,7 +9,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
 #include <bit>
+#include <chrono>
 
 #include "kernel/xma/context.h"
 #include "kernel/xma/decoder.h"
@@ -106,8 +108,15 @@ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
 #if REX_PLATFORM_SWITCH
   RexSwitchSetCurrentThreadPriority(REX_SWITCH_PRIO_AUDIO);
 #endif
+  auto report = std::chrono::steady_clock::now();
   while (!stop.stop_requested()) {
     bool did_work = false;
+    if (const auto now = std::chrono::steady_clock::now(); now - report >= std::chrono::seconds(10)) {
+      report = now;
+      if (const u32 late = late_decodes_.exchange(0, std::memory_order_relaxed)) {
+        REXAPU_INFO("XMA: {} decodes in 10 s finished by the thread that needed them", late);
+      }
+    }
     // The contexts just kicked, without a pass over every one. The full pass below is for contexts
     // enabled without a mark.
     for (u32 word = 0; word < pending_.size(); ++word) {
@@ -115,7 +124,6 @@ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
            bits &= bits - 1) {
         XMAContext& context = contexts_[word * 32 + std::countr_zero(bits)];
         if (context.Work()) {
-          context.SignalWorkDone();
           REX_PERF_INC("xma_frames_decoded");
           did_work = true;
         }
@@ -128,7 +136,6 @@ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
       XMAContext& context = contexts_[n];
       bool worked = context.Work();
       if (worked) {
-        context.SignalWorkDone();
         REX_PERF_INC("xma_frames_decoded");
       }
       did_work = did_work || worked;
@@ -142,7 +149,16 @@ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
     if (did_work) {
       continue;
     }
-    rex::platform::Wait(work_event_.get(), false);
+    // Every kick set the event, which holds a lock the mixing threads then waited for: some fifty of them a period. Only
+    // the one that finds the worker asleep does now. The list is looked at again after saying so (a kick marks first
+    // and looks at the sign after).
+    asleep_.store(true, std::memory_order_seq_cst);
+    const bool more = std::ranges::any_of(
+        pending_, [](const std::atomic<u32>& word) { return word.load(std::memory_order_seq_cst) != 0; });
+    if (!more) {
+      rex::platform::Wait(work_event_.get(), false);
+    }
+    asleep_.store(false, std::memory_order_seq_cst);
   }
 }
 
@@ -214,6 +230,9 @@ bool XMADecoder::BlockOnContext(u32 context_ptr, bool poll) {
   }
 
   XMAContext& context = contexts_[context_id];
+  if (context.FinishPending()) {
+    late_decodes_.fetch_add(1, std::memory_order_relaxed);
+  }
   return context.WaitIdle(poll);
 }
 
@@ -282,8 +301,10 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
 #if REX_PLATFORM_SWITCH
     // The worker decodes. It runs above every title thread, so it starts at once, while the title
     // thread that kicks can be preempted by the GPU thread in the middle of a decode.
-    pending_[r - XMARegister::Context0Kick].fetch_or(kicked_value, std::memory_order_release);
-    work_event_->Set();
+    pending_[r - XMARegister::Context0Kick].fetch_or(kicked_value, std::memory_order_seq_cst);
+    if (asleep_.exchange(false, std::memory_order_seq_cst)) {
+      work_event_->Set();
+    }
     return;
 #endif
     // Decode inline, a worker sweep would stall the audio thread 50 to 100ms in kick bursts.
@@ -292,7 +313,6 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
         u32 context_id = base_context_id + i;
         auto& context = contexts_[context_id];
         if (context.Work()) {
-          context.SignalWorkDone();
         }
       }
     }
@@ -304,6 +324,12 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
       if (value & 1) {
         u32 context_id = base_context_id + i;
         auto& context = contexts_[context_id];
+        // The hardware is long done by now. A worker behind on its list has not started this one, and
+        // to disable it would throw the request away: the voice plays a gap, a crackle whenever the
+        // mixing runs several periods in a row to catch up.
+        if (context.FinishPending()) {
+          late_decodes_.fetch_add(1, std::memory_order_relaxed);
+        }
         context.Disable();
         // Block until an in flight decode finishes before the guest may modify the context.
         context.WaitIdle(false);

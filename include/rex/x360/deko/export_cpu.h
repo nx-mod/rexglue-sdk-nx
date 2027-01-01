@@ -7,7 +7,7 @@
 //
 // CompilarExport decodes the microcode once into small vector operations over numbered slots (registers, constants,
 // predicates, exports), or refuses it (the draw then goes to the GPU as any other). EjecutarExport runs them through a
-// table of handlers, kCarriles vertices at a time: every register component is a vector of lanes. While all lanes go
+// table of handlers, 4, 8 or 16 vertices at a time: every register component is a vector of lanes. While all lanes go
 // the same way they run without masks; when they part, each has its own place in the control flow and the lowest one
 // runs first, which joins them again after a forward jump or a loop. Results match Xenia's ShaderInterpreter (one
 // vertex at a time), plus the absolute value of constants, which that one leaves out and XenosRecomp applies.
@@ -23,7 +23,6 @@
 
 namespace rex::x360 {
 
-inline constexpr uint32_t kCarriles = 16;
 
 struct ProgramaExport;  // opaque: export_cpu.cpp
 
@@ -52,6 +51,8 @@ bool PrepararTexturaCpu(const uint32_t* fetch, const uint8_t* memoria, uint32_t 
                         const char*& motivo);
 void MuestrearTexturaCpu(const TexturaCpu& textura, float u, float v, float* rgba);  // level 0; zeros without datos
 
+// Whether a vertex shader's microcode writes guest memory: it has an ALLOC of the memory kind.
+bool EscribeMemoria(std::span<const uint32_t> microcodigo);
 // The program for a vertex shader's microcode, or null with the reason in `motivo`.
 std::shared_ptr<const ProgramaExport> CompilarExport(std::span<const uint32_t> microcodigo, const char*& motivo);
 // The texture fetch constants it reads (a bit each).

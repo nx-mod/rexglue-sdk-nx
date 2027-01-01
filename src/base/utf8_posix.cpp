@@ -6,9 +6,63 @@ static_assert(!REX_PLATFORM_WIN32, "This file is POSIX-only");
 #include <cstdint>
 #include <string>
 
+#if !REX_PLATFORM_SWITCH
 #include <iconv.h>
+#endif
 
 #include <rex/string/text.h>
+
+#if REX_PLATFORM_SWITCH
+
+// Without portlibs' libiconv, one more package to install for the names of Japanese titles alone. ASCII, the same in both
+// encodings, goes through; the half-width katakana too; the two-byte characters become '?'.
+namespace rex::string {
+
+std::string ShiftJISToUTF8(const std::string_view source) {
+  std::string result;
+  result.reserve(source.size());
+  for (size_t i = 0; i < source.size(); ++i) {
+    const u8 c = static_cast<u8>(source[i]);
+    if (c < 0x80) {
+      result.push_back(static_cast<char>(c));
+    } else if (c >= 0xA1 && c <= 0xDF) {
+      const u32 point = 0xFF61u + (c - 0xA1u);
+      result.push_back(static_cast<char>(0xE0u | (point >> 12)));
+      result.push_back(static_cast<char>(0x80u | ((point >> 6) & 0x3Fu)));
+      result.push_back(static_cast<char>(0x80u | (point & 0x3Fu)));
+    } else {
+      result.push_back('?');
+      ++i;  // the second byte
+    }
+  }
+  return result;
+}
+
+std::string UTF8ToShiftJIS(const std::string_view source) {
+  std::string result;
+  result.reserve(source.size());
+  for (size_t i = 0; i < source.size();) {
+    const u8 c = static_cast<u8>(source[i]);
+    size_t length = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+    length = length < source.size() - i ? length : source.size() - i;
+    if (c < 0x80) {
+      result.push_back(static_cast<char>(c));
+    } else {
+      u32 point = 0;
+      if (length == 3) {
+        point = ((c & 0x0Fu) << 12) | ((static_cast<u8>(source[i + 1]) & 0x3Fu) << 6) |
+                (static_cast<u8>(source[i + 2]) & 0x3Fu);
+      }
+      result.push_back(point >= 0xFF61u && point <= 0xFF9Fu ? static_cast<char>(point - 0xFF61u + 0xA1u) : '?');
+    }
+    i += length;
+  }
+  return result;
+}
+
+}  // namespace rex::string
+
+#else
 
 namespace rex::string {
 
@@ -82,3 +136,5 @@ std::string UTF8ToShiftJIS(const std::string_view source) {
 }
 
 }  // namespace rex::string
+
+#endif  // REX_PLATFORM_SWITCH

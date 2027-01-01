@@ -1,6 +1,7 @@
 // nfsmw - deko3d renderer: frames and work slots, render targets, copies (resolve and clear), the output pass with
 // the game's gamma ramp, the DKSH cache file and the statistics. See nfsmw_dk_render.h.
 
+#include <rex/diario.h>
 #include <rex/x360/deko/destinos.h>
 
 #include <rex/x360/deko/settings.h>
@@ -304,7 +305,8 @@ void main() {
          texelFetch(origen, s + ivec2(1, 1), 0)) * 0.25;
 #endif
   } else {
-    v = texelFetch(origen, p + copia.desplazamiento.xy, 0);
+    // escala.y: the source's texels to one of the destination's, when they are at two scales (LlevarContenido).
+    v = texelFetch(origen, (copia.escala.y > 0.0 ? ivec2((vec2(p) + 0.5) * copia.escala.y) : p) + copia.desplazamiento.xy, 0);
   }
   if (copia.modo.x == 3) {
     // A 7e3 drawing read as 8_8_8_8: its 32-bit word (R | G << 10 | B << 20 | A << 30), byte by byte.
@@ -409,6 +411,28 @@ void main() {
 }
 )";
 
+// The scale of the targets of a pitch, in samples: only the scene's, 1160 and 1200 pixels in Halo 3 (twice that in its 4x
+// menu). The half-size effects, shadows, exposure and the small ones the CPU reads back keep the game's size.
+constexpr uint32_t kPitch4x = 2240;
+constexpr uint32_t kEscalaMinima = 6;  // of the automatic scale: 864x480
+bool EscalaAutomatica() { return rex::x360::GetDekoSettings().escena_octavos.Get() == 0; }
+// The ring's thread only. It follows the setting at the end of each frame (AjustarEscala).
+uint32_t& OctavosEscena() {
+  static uint32_t octavos =
+      EscalaAutomatica() ? 8u : std::max(4u, uint32_t(rex::x360::GetDekoSettings().escena_octavos.Get()));
+  return octavos;
+}
+// A 4x surface with one sample a pixel is half as many of its samples a side: a whole number of eighths only from an even
+// scale, an odd one is rounded down.
+bool UnaMuestra(uint32_t pitch) {
+  static const bool una = !rex::x360::GetDekoSettings().muestras_4x.Get();
+  return una && pitch >= kPitch4x;
+}
+uint32_t OctavosDe(uint32_t pitch, uint32_t escena = OctavosEscena()) {
+  return UnaMuestra(pitch) ? escena / 2 : (pitch >= 1120 && pitch < 1600) || pitch >= kPitch4x ? escena : 8;
+}
+constexpr uint32_t kClaseInterfaz = 4;  // in a colour target's key, next to the 64-bit and float bits (ImagenColor)
+
 constexpr uint32_t kRampaExacta = 1, kRampaGraduacion = 2, kRampaFxaa = 4;
 constexpr uint32_t kBytesUboRampa = 4 * 16;  // mezcla, efectos, desplazamiento, inverso (the ramp is a texture)
 
@@ -426,7 +450,7 @@ RenderDk::RenderDk(deko::ProveedorDeko3d& proveedor, rex::x360::GuestPhysical me
   config.mb_codigo = 16;
   config.mb_trozo_imagenes = 32;
   config.descriptores_imagen = 8192;
-  config.descriptores_sampler = 1024;
+  config.descriptores_sampler = 2048;
   nucleo_.Crear(proveedor_.dispositivo(), config);
   geometria_.Crear(nucleo_, uint32_t(rex::x360::GetDekoSettings().geometria_mb.Get()), rex::x360::GetDekoSettings().geometria_muestreo.Get());
   descriptores_por_liberar_.resize(kRanuras);
@@ -435,22 +459,26 @@ RenderDk::RenderDk(deko::ProveedorDeko3d& proveedor, rex::x360::GuestPhysical me
   lectura_bloque_ = nucleo_.CrearBloqueLectura(kRanuras * kBytesLecturaRanura, "lecturas de vuelta (por ranura)");
   // GPU-cached: atomics and stores in uncached memory went to DRAM one by one (Halo 3's particle updates, 20 ms a
   // frame). The fence flushes them; the region's counter is zeroed through the command list.
-  export_bloque_ = rex::x360::GetDekoSettings().exportacion_memoria.Get()
-                       ? nucleo_.CrearBloqueLecturaCacheado(kRanuras * kDwordsExportRanura * 4,
-                                                            "registros de exportacion a memoria")
-                       : nullptr;
+  // Made even if the setting is off: it can be turned on while playing.
+  export_bloque_ = nucleo_.CrearBloqueLecturaCacheado(kRanuras * kDwordsExportRanura * 4,
+                                                      "registros de exportacion a memoria");
   if (export_bloque_) {
     export_cpu_ = static_cast<uint32_t*>(dkMemBlockGetCpuAddr(export_bloque_));
     export_gpu_ = dkMemBlockGetGpuAddr(export_bloque_);
   }
   lectura_cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(lectura_bloque_));
   lectura_gpu_ = dkMemBlockGetGpuAddr(lectura_bloque_);
-  if (rex::x360::GetDekoSettings().perfil_gpu_s.Get() > 0) {
+  {  // always: the slowdown log turns it on while playing
     perfil_bloque_ = nucleo_.CrearBloqueLectura(kMarcasPerfil * 32, "perfil de la GPU por dibujo");
     perfil_cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(perfil_bloque_));
     perfil_gpu_ = dkMemBlockGetGpuAddr(perfil_bloque_);
     perfil_marcas_.reserve(kMarcasPerfil);
     perfil_ns_ = deko::AhoraNs();
+  }
+  oclusion_bloque_ = nucleo_.CrearBloqueLectura(kRanuras * kMarcasOclusion * 16, "muestras de las consultas de oclusion");
+  if (oclusion_bloque_) {
+    oclusion_cpu_ = static_cast<const uint8_t*>(dkMemBlockGetCpuAddr(oclusion_bloque_));
+    oclusion_gpu_ = dkMemBlockGetGpuAddr(oclusion_bloque_);
   }
   rampa_gamma_ = rex::x360::GetDekoSettings().rampa_gamma.Get();
   for (uint32_t i = 0; i < 256; ++i) {
@@ -574,6 +602,7 @@ void RenderDk::AsegurarTrabajo() {
   }
   lecturas_[trabajo_ % kRanuras].trabajo = trabajo_;
   LeerMarcasGpu(uint32_t(trabajo_ % kRanuras));
+  LeerOclusion(uint32_t(trabajo_ % kRanuras));  // if no query has read it yet
   dedupe_.NuevoFotograma(trabajo_);  // a new upload ring: the copies of the previous works are not here
   geometria_.NuevoTrabajo(trabajo_);
   InicioDeTrabajo();
@@ -743,7 +772,8 @@ void RenderDk::AntesDe3D() {
 }
 
 bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32_t ancho, uint32_t alto,
-                        ImagenDk& destino, uint32_t dx, uint32_t dy, int32_t modo, float escala, uint32_t muestras) {
+                        ImagenDk& destino, uint32_t dx, uint32_t dy, int32_t modo, float escala, uint32_t muestras,
+                        float relacion) {
   // A 4x resolve whose rows the companion holds newer (a 4x pass drew them): read there, not unpacked first. Halo 3's
   // menu resolves each tile after drawing it; each one unpacked every row drawn so far (about 36 a frame).
   const ImagenDk* ms_origen = nullptr;
@@ -776,7 +806,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
                                      int32_t(muestras),
                                      promedio ? int32_t(dx | (dy << 16)) : 0};
   const int32_t modos[4] = {modo, 0, 0, 0};
-  const float escalas[4] = {escala, 0.0f, 0.0f, 0.0f};
+  const float escalas[4] = {escala, relacion, 0.0f, 0.0f};
   std::memcpy(ubo.cpu, desplazamiento, sizeof(desplazamiento));
   std::memcpy(ubo.cpu + 16, modos, sizeof(modos));
   std::memcpy(ubo.cpu + 32, escalas, sizeof(escalas));
@@ -913,8 +943,10 @@ bool RenderDk::BorradoRapidoD3D(const uint32_t* r, uint32_t cuenta) {
       const float ys[3] = {valor(v * kZancada + 1), valor((v + 1) * kZancada + 1), valor((v + 2) * kZancada + 1)};
       if (std::floor(std::min({xs[0], xs[1], xs[2]}) + 0.5f) <= 0.0f &&
           std::floor(std::min({ys[0], ys[1], ys[2]}) + 0.5f) <= 0.0f) {
-        cubre_x = std::max(cubre_x, uint32_t(std::max(0.0f, std::floor(std::max({xs[0], xs[1], xs[2]}) + 0.5f))) * por_x);
-        cubre_y = std::max(cubre_y, uint32_t(std::max(0.0f, std::floor(std::max({ys[0], ys[1], ys[2]}) + 0.5f))) * por_y);
+        cubre_x = std::max(cubre_x, Escalar(uint32_t(std::max(0.0f, std::floor(std::max({xs[0], xs[1], xs[2]}) + 0.5f))) * por_x,
+                                            imagen.octavos));
+        cubre_y = std::max(cubre_y, Escalar(uint32_t(std::max(0.0f, std::floor(std::max({ys[0], ys[1], ys[2]}) + 0.5f))) * por_y,
+                                            imagen.octavos));
       }
     }
     // A clear of all the rows in use: pending, as a resolve's clear (HacerBorradoPendiente), done when the image is next
@@ -959,14 +991,17 @@ bool RenderDk::BorradoRapidoD3D(const uint32_t* r, uint32_t cuenta) {
       // A rectangle's corners sit on pixel edges; the surface's pixels are por_x x por_y of the buffer's.
       const float xs[3] = {valor(v * kZancada), valor((v + 1) * kZancada), valor((v + 2) * kZancada)};
       const float ys[3] = {valor(v * kZancada + 1), valor((v + 1) * kZancada + 1), valor((v + 2) * kZancada + 1)};
-      const int32_t x0 = std::clamp(int32_t(std::floor(std::min({xs[0], xs[1], xs[2]}) + 0.5f)) * int32_t(por_x), 0,
-                                    int32_t(imagen.ancho));
-      const int32_t y0 = std::clamp(int32_t(std::floor(std::min({ys[0], ys[1], ys[2]}) + 0.5f)) * int32_t(por_y), 0,
-                                    int32_t(imagen.alto));
-      const int32_t x1 = std::clamp(int32_t(std::floor(std::max({xs[0], xs[1], xs[2]}) + 0.5f)) * int32_t(por_x), x0,
-                                    int32_t(imagen.ancho));
-      const int32_t y1 = std::clamp(int32_t(std::floor(std::max({ys[0], ys[1], ys[2]}) + 0.5f)) * int32_t(por_y), y0,
-                                    int32_t(imagen.alto));
+      const int32_t k = int32_t(imagen.octavos);  // the start rounded down, the end up
+      const int32_t x0 = std::clamp((int32_t(std::floor(std::min({xs[0], xs[1], xs[2]}) + 0.5f)) * int32_t(por_x) * k) >> 3,
+                                    0, int32_t(imagen.ancho));
+      const int32_t y0 = std::clamp((int32_t(std::floor(std::min({ys[0], ys[1], ys[2]}) + 0.5f)) * int32_t(por_y) * k) >> 3,
+                                    0, int32_t(imagen.alto));
+      const int32_t x1 =
+          std::clamp((int32_t(std::floor(std::max({xs[0], xs[1], xs[2]}) + 0.5f)) * int32_t(por_x) * k + 7) >> 3, x0,
+                     int32_t(imagen.ancho));
+      const int32_t y1 =
+          std::clamp((int32_t(std::floor(std::max({ys[0], ys[1], ys[2]}) + 0.5f)) * int32_t(por_y) * k + 7) >> 3, y0,
+                     int32_t(imagen.alto));
       if (x1 <= x0 || y1 <= y0) {
         continue;
       }
@@ -996,8 +1031,9 @@ void RenderDk::MarcarBaldosas(const ImagenDk& imagen, uint32_t y0, uint32_t y1) 
   }
   constexpr uint32_t kBaldosas = 2048;  // 10 MB of 5120-byte tiles
   const uint32_t por_fila = ((imagen.edram_pitch + 79) / 80) * (imagen.edram_64 ? 2 : 1);
-  const uint32_t hasta = std::min((y1 + 15) / 16, (imagen.alto + 15) / 16);
-  for (uint32_t k = y0 / 16; k < hasta; ++k) {
+  const uint32_t alto_baldosa = 2 * imagen.octavos;  // 16 rows, on the image's scale
+  const uint32_t hasta = std::min((y1 + alto_baldosa - 1) / alto_baldosa, (imagen.alto + alto_baldosa - 1) / alto_baldosa);
+  for (uint32_t k = y0 / alto_baldosa; k < hasta; ++k) {
     for (uint32_t j = 0; j < por_fila; ++j) {
       dueno_baldosa_[(imagen.edram_base + k * por_fila + j) % kBaldosas] = imagen.clave_edram;
     }
@@ -1011,9 +1047,11 @@ void RenderDk::TraerBaldosas(ImagenDk& imagen, uint32_t filas) {
   if (!con_baldosas || !imagen.clave_edram) {
     return;
   }
-  const uint32_t ancho_baldosa = imagen.edram_64 ? 40 : 80;
+  const uint32_t ancho_baldosa = (imagen.edram_64 ? 5 : 10) * imagen.octavos;  // 40 or 80 samples by 16, scaled
+  const uint32_t alto_baldosa = 2 * imagen.octavos;
   const uint32_t por_fila = ((imagen.edram_pitch + 79) / 80) * (imagen.edram_64 ? 2 : 1);
-  const uint32_t filas_baldosas = std::min((filas + 15) / 16, (imagen.alto + 15) / 16);
+  const uint32_t filas_baldosas =
+      std::min((filas + alto_baldosa - 1) / alto_baldosa, (imagen.alto + alto_baldosa - 1) / alto_baldosa);
   // A run: consecutive tiles of one tile row that come from consecutive tiles of one row of the same other target.
   ImagenDk* origen = nullptr;
   uint32_t desde_j = 0, origen_j = 0, origen_k = 0, cuantas = 0, fila = 0;
@@ -1022,11 +1060,11 @@ void RenderDk::TraerBaldosas(ImagenDk& imagen, uint32_t filas) {
     if (!origen || !cuantas) {
       return;
     }
-    const uint32_t xo = origen_j * ancho_baldosa, yo = origen_k * 16;
-    const uint32_t xd = desde_j * ancho_baldosa, yd = fila * 16;
+    const uint32_t xo = origen_j * ancho_baldosa, yo = origen_k * alto_baldosa;
+    const uint32_t xd = desde_j * ancho_baldosa, yd = fila * alto_baldosa;
     if (xo < origen->ancho && yo < origen->alto && xd < imagen.ancho && yd < imagen.alto) {
       const uint32_t w = std::min({cuantas * ancho_baldosa, origen->ancho - xo, imagen.ancho - xd});
-      const uint32_t h = std::min({16u, origen->alto - yo, imagen.alto - yd});
+      const uint32_t h = std::min({alto_baldosa, origen->alto - yo, imagen.alto - yd});
       const bool origen_flotante = origen->formato == DkImageFormat_RGBA16_Float;
       const bool destino_flotante = imagen.formato == DkImageFormat_RGBA16_Float;
       int32_t modo = kCopiaValor;
@@ -1061,11 +1099,12 @@ void RenderDk::TraerBaldosas(ImagenDk& imagen, uint32_t filas) {
         // The same base and pitch in the other family carries its content over itself (DestinoColor); a 64-bit
         // target's tiles hold other pixels than a 32-bit one's, which a copy of values cannot rearrange.
         if (it != destinos_.end() && it->second.viva && it->second.edram_64 == imagen.edram_64 &&
+            it->second.octavos == imagen.octavos &&  // a copy is texel for texel
             !(it->second.edram_base == imagen.edram_base && it->second.edram_pitch == imagen.edram_pitch)) {
           const ImagenDk& o = it->second;
           const uint32_t por_fila_otra = ((o.edram_pitch + 79) / 80) * (o.edram_64 ? 2 : 1);
           const uint32_t d = (baldosa + kBaldosas - o.edram_base) % kBaldosas;
-          if (d < por_fila_otra * ((o.alto + 15) / 16)) {
+          if (d < por_fila_otra * ((o.alto + alto_baldosa - 1) / alto_baldosa)) {
             otra = &it->second;
             oj = d % por_fila_otra;
             ok = d / por_fila_otra;
@@ -1177,6 +1216,10 @@ void RenderDk::RestaurarEstencil(const ImagenDk& color, ImagenDk& profundidad, c
   if (!vs_salida_valido_ || !fs_estencil_valido_ || !rect.width || !rect.height) {
     return;
   }
+  const bool escalado = color.octavos != 8;  // the tiles' halves are another width there
+  if (color.octavos != profundidad.octavos || (escalado && !fs_estencil_escalado_valido_[color.octavos])) {
+    return;
+  }
   LeerMuestras(const_cast<ImagenDk&>(color));
   EscribirMuestras(profundidad);
   AsegurarTrabajo();
@@ -1216,17 +1259,19 @@ void RenderDk::RestaurarEstencil(const ImagenDk& color, ImagenDk& profundidad, c
   dkCmdBufBindDepthStencilState(cmd, &ds);
   dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
   dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
-  const DkShader* shaders[2] = {&vs_salida_, fs_estencil_exportado_valido_ ? &fs_estencil_exportado_ : &fs_estencil_};
+  const DkShader* shaders[2] = {&vs_salida_, escalado                        ? &fs_estencil_escalado_[color.octavos]
+                                               : fs_estencil_exportado_valido_ ? &fs_estencil_exportado_
+                                                                               : &fs_estencil_};
   dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
   dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(ranura, 0));
-  if (fs_estencil_exportado_valido_) {
+  if (escalado || fs_estencil_exportado_valido_) {
     // Every fragment, write mask 0xFF: the replace op writes the exported reference.
     dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, 0xFF, 0x00, 0xFF);
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
   }
   // The clear pass (write mask 0xFF, reference 0, every fragment), then one pass per bit (write mask 1 << bit,
   // reference 0xFF, only the fragments whose byte has it).
-  for (int32_t bit = -1; bit < 8 && !fs_estencil_exportado_valido_; ++bit) {
+  for (int32_t bit = -1; bit < 8 && !escalado && !fs_estencil_exportado_valido_; ++bit) {
     const deko::Subida ubo = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
     if (!ubo) {
       break;
@@ -1337,7 +1382,7 @@ void RenderDk::PrepararDestino(ImagenDk& imagen) {
 }
 
 // The image for a base in one format (one per base and family: 8-bit, float, and the 64-bit ones), created cleared.
-ImagenDk* RenderDk::ImagenColor(uint32_t base, uint32_t formato, uint32_t pitch) {
+ImagenDk* RenderDk::ImagenColor(uint32_t base, uint32_t formato, uint32_t pitch, bool interfaz) {
   if (!pitch) {
     Rechazar(7, "destino de render con pitch 0");
     return nullptr;
@@ -1346,7 +1391,7 @@ ImagenDk* RenderDk::ImagenColor(uint32_t base, uint32_t formato, uint32_t pitch)
   // and copies as 8_8_8_8 out of the same tiles). Every format here is RGBA8 on the host, so the key only tells the
   // 32-bit formats from the 64-bit ones (16_16_16_16 and its float, 5 and 7), whose tiles hold half the pixels.
   const bool flotante = EsDestinoFlotante(formato);
-  const uint32_t clase = ((formato == 5 || formato == 7) ? 1u : 0u) | (flotante ? 2u : 0u);
+  const uint32_t clase = ((formato == 5 || formato == 7) ? 1u : 0u) | (flotante ? 2u : 0u) | (interfaz ? kClaseInterfaz : 0u);
   const uint64_t clave = (uint64_t(base) << 20) | (uint64_t(clase) << 16) | pitch;
   if (auto it = destinos_.find(clave); it != destinos_.end()) {
     return &it->second;
@@ -1358,12 +1403,16 @@ ImagenDk* RenderDk::ImagenColor(uint32_t base, uint32_t formato, uint32_t pitch)
   if (rex::x360::GetDekoSettings().compresion_color.Get()) {
     flags |= DkImageFlags_HwCompression;
   }
-  if (!CrearImagen(imagen, DkImageType_2D, flotante ? DkImageFormat_RGBA16_Float : DkImageFormat_RGBA8_Unorm, pitch, alto,
-                   1, 1, flags, "destino de color")) {
+  const uint32_t octavos = interfaz ? 8 : OctavosDe(pitch);
+  if (!CrearImagen(imagen, DkImageType_2D, flotante ? DkImageFormat_RGBA16_Float : DkImageFormat_RGBA8_Unorm,
+                   Escalar(pitch, octavos), Escalar(alto, octavos), 1, 1, flags, "destino de color")) {
     Rechazar(8, "no se pudo crear un destino de render");
     return nullptr;
   }
-  REXLOG_CAT_INFO(rex::log::deko, "[deko3d] destino de render base {:03X}, formato {}, {}x{}", base, formato, pitch, alto);
+  REXLOG_CAT_INFO(rex::log::deko, "[deko3d] destino de render base {:03X}, formato {}, {}x{}{}", base, formato, pitch, alto,
+                  interfaz ? " (imagen final e interfaz, a su tamano)" : "");
+  imagen.octavos = octavos;
+  imagen.una_muestra = UnaMuestra(pitch);
   imagen.edram_base = base;
   imagen.edram_pitch = pitch;
   imagen.edram_64 = (clase & 1u) != 0;
@@ -1374,17 +1423,31 @@ ImagenDk* RenderDk::ImagenColor(uint32_t base, uint32_t formato, uint32_t pitch)
 }
 
 // With deko_destinos_flotantes on, the 2_10_10_10 family (2, 3 = 7e3, 10, 12 = 7e3 as 16_16_16_16) is float as well:
-// a 7e3 drawing keeps its [0, 32) range (Halo 3's tone-mapped frame). Its 8-bit formats stay 8-bit.
+// a 7e3 drawing keeps its [0, 32) range (Halo 3's tone-mapped frame). Also 16_16 (4), whose range is -32..32, and its
+// float (6): an 8-bit image loses everything below 0. Its 8-bit formats stay 8-bit.
 bool RenderDk::EsDestinoFlotante(uint32_t formato) const {
   static const bool con_flotantes = rex::x360::GetDekoSettings().destinos_flotantes.Get();
   return con_flotantes &&
-         (DestinoFlotante(formato) || formato == 2 || formato == 3 || formato == 10 || formato == 12);
+         (DestinoFlotante(formato) || formato == 4 || formato == 6 || formato == 2 || formato == 3 || formato == 10 || formato == 12);
+}
+
+// With the scene drawn smaller, its last pass (the tone-mapped picture, one triangle over all of it) and the interface over
+// that keep the game's size: letters, window frames and the HUD's lines a pixel wide do not survive 864x480, and the two
+// passes together are 1.5 ms of the GPU at 1152x640. They are Halo 3's only draws in 7e3 on a surface of the scene's
+// width with no depth buffer nor other target, and get an image of their own.
+bool RenderDk::EsPaseInterfaz(const uint64_t claves[5], uint32_t pitch) const {
+  if (interfaz_apagada_ || !claves[0] || claves[1] || claves[2] || claves[3] || claves[4]) {
+    return false;
+  }
+  const uint32_t formato = uint32_t(claves[0] >> 16) & 0xF;
+  return (formato == 3 || formato == 12) && ((claves[0] >> 20) & 0x3) == 0 && pitch >= 1120 && pitch < 1600 &&
+         EsDestinoFlotante(formato);
 }
 
 // A base's colour target for a draw (para_copia false) or a copy (true). A 32-bit base used in both families has two
 // images (Halo 3's 0x4C0: 7e3 drawings, 2_10_10_10 and 8_8_8_8 ones, copies as 10, 0 and 12): a draw in the other
 // family first carries the content over (LlevarContenido) and takes the base; a copy reads whichever image holds it.
-ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch, bool para_copia) {
+ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch, bool para_copia, bool interfaz) {
   static const bool con_flotantes = rex::x360::GetDekoSettings().destinos_flotantes.Get();
   const bool de_64 = formato == 5 || formato == 7;
   if (!con_flotantes || de_64 || !pitch) {
@@ -1400,7 +1463,7 @@ ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch
   if (para_copia && propietaria) {
     return propietaria;
   }
-  ImagenDk* imagen = ImagenColor(base, formato, pitch);
+  ImagenDk* imagen = ImagenColor(base, formato, pitch, interfaz);
   if (!imagen) {
     return nullptr;
   }
@@ -1408,8 +1471,7 @@ ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch
     LlevarContenido(*propietaria, *imagen, formato);
   }
   if (!para_copia || !propietaria) {
-    const bool flotante = EsDestinoFlotante(formato);
-    propietario_[clave_base] = (uint64_t(base) << 20) | (uint64_t(flotante ? 2u : 0u) << 16) | pitch;
+    propietario_[clave_base] = imagen->clave_edram;
   }
   return imagen;
 }
@@ -1472,6 +1534,29 @@ void RenderDk::LlevarContenido(ImagenDk& origen, ImagenDk& destino, uint32_t for
   } else if (!origen_flotante && destino_flotante && destino_7e3) {
     modo = kCopia8888A7e3;
   }
+  if (origen.octavos != destino.octavos) {
+    HacerBorradoPendiente(origen);
+    // To or from the interface's image: the nearest texel, as what comes next is drawn over all of it. A game that kept
+    // going from one to the other in a frame would lose detail each time: then it stays on the scene's.
+    if (interfaz_fotograma_ != fotograma_) {
+      interfaz_fotograma_ = fotograma_;
+      interfaz_cambios_ = 0;
+    }
+    if (++interfaz_cambios_ > 8 && !interfaz_apagada_) {
+      interfaz_apagada_ = true;
+      REXLOG_CAT_INFO(rex::log::deko, "[deko3d] la interfaz vuelve a la escala de la escena: {} cambios en un fotograma",
+                      interfaz_cambios_);
+    }
+    const uint32_t filas = std::max(origen.alto_usado * 8 / origen.octavos, destino.alto_usado * 8 / destino.octavos);
+    const uint32_t alto = filas ? std::min(destino.alto, Escalar(filas, destino.octavos)) : destino.alto;
+    if (Copiar3D(origen, 0, 0, destino.ancho, alto, destino, 0, 0, modo, 1.0f, 1, float(origen.octavos) / float(destino.octavos))) {
+      destino.formato_dibujo = modo == kCopia8888A7e3 ? uint8_t(formato_destino) : origen.formato_dibujo;
+      destino.alto_usado = std::max(destino.alto_usado, alto);
+      destino.borrado_pendiente = false;
+      ++contenidos_llevados_;
+    }
+    return;
+  }
   const uint32_t alto = std::min(origen.alto, std::max(origen.alto_usado, destino.alto_usado) ? std::max(origen.alto_usado, destino.alto_usado) : origen.alto);
   if (origen.borrado_pendiente && origen.ancho == destino.ancho && origen.alto == destino.alto) {
     // One colour everywhere: the other image gets the same clear, in its own format, instead of a copy. In a 4x pass
@@ -1509,10 +1594,14 @@ ImagenDk* RenderDk::DestinoProfundidad(uint32_t base, uint32_t formato, uint32_t
   // compression: untested on deko3d, and copies broke it on nouveau (HowToDeko3d.md, section 5.10).
   static const uint32_t flags_z =
       DkImageFlags_UsageRender | (rex::x360::GetDekoSettings().compresion_profundidad.Get() ? DkImageFlags_HwCompression : 0u);
-  if (!CrearImagen(imagen, DkImageType_2D, DkImageFormat_Z24S8, pitch, alto, 1, 1, flags_z, "destino de profundidad")) {
+  const uint32_t octavos = OctavosDe(pitch);
+  if (!CrearImagen(imagen, DkImageType_2D, DkImageFormat_Z24S8, Escalar(pitch, octavos), Escalar(alto, octavos), 1, 1, flags_z,
+                   "destino de profundidad")) {
     Rechazar(12, "no se pudo crear un destino de profundidad");
     return nullptr;
   }
+  imagen.octavos = octavos;
+  imagen.una_muestra = UnaMuestra(pitch);
   REXLOG_CAT_INFO(rex::log::deko, "[deko3d] destino de profundidad base {:03X}, formato {}, {}x{}", base, formato, pitch, alto);
   ImagenDk& nueva = profundidades_.emplace(clave, imagen).first->second;
   PrepararDestino(nueva);
@@ -1525,18 +1614,19 @@ ImagenDk* RenderDk::DestinoProfundidad(uint32_t base, uint32_t formato, uint32_t
 // same width and kind, whose rows down plus that height make its height, is that texture at those rows: `base` becomes
 // the texture's base and `filas` the rows down. nullptr if there is none.
 RenderDk::Resuelta* RenderDk::BandaDe(uint32_t& base, uint32_t ancho, uint32_t alto_destino, uint32_t pitch,
-                                      bool profundidad, uint32_t& filas) {
+                                      bool profundidad, uint32_t& filas, uint32_t octavos) {
   static const bool bandas_profundidad = rex::x360::GetDekoSettings().bandas_profundidad.Get();
   if (profundidad && !bandas_profundidad) {
     return nullptr;
   }
   const uint64_t fila_baldosas = uint64_t((pitch + 31) / 32) * 4096;  // 32 rows of 4-byte texels
   for (auto& [b, r] : resueltas_) {
-    if (b >= base || r.imagen.profundidad != profundidad || r.imagen.ancho != ancho) {
+    if (b >= base || r.imagen.profundidad != profundidad || r.imagen.ancho_juego != ancho ||
+        r.imagen.octavos != octavos) {
       continue;
     }
     const uint64_t d = base - b;
-    if (d % fila_baldosas == 0 && (d / fila_baldosas) * 32 + alto_destino == r.imagen.alto) {
+    if (d % fila_baldosas == 0 && (d / fila_baldosas) * 32 + alto_destino == r.imagen.alto_juego) {
       filas = uint32_t(d / fila_baldosas) * 32;
       base = b;
       ++bandas_resueltas_;
@@ -1547,11 +1637,14 @@ RenderDk::Resuelta* RenderDk::BandaDe(uint32_t& base, uint32_t ancho, uint32_t a
 }
 
 RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uint32_t alto, uint32_t formato,
-                                              bool intercambio_rb, bool profundidad) {
+                                              bool intercambio_rb, bool profundidad, uint32_t octavos) {
   if (!ancho || !alto) {
     Rechazar(9, "copia a una textura de tamano 0");
     return nullptr;
   }
+  const uint32_t ancho_juego = ancho, alto_juego = alto;
+  ancho = Escalar(ancho, octavos);
+  alto = Escalar(alto, octavos);
   static const bool con_flotantes = rex::x360::GetDekoSettings().destinos_flotantes.Get();
   static const bool frontal_10_bits = rex::x360::GetDekoSettings().frontal_10_bits.Get();
   const bool diez_bits = frontal_10_bits && base == ultimo_frontal_ && (formato == 7 || formato == 54);
@@ -1561,7 +1654,8 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
                                                                                 : DkImageFormat_RGBA8_Unorm;
   if (auto it = resueltas_.find(base); it != resueltas_.end()) {
     Resuelta& r = it->second;
-    if (r.imagen.ancho == ancho && r.imagen.alto == alto && r.imagen.formato == formato_host) {
+    if (r.imagen.ancho == ancho && r.imagen.alto == alto && r.imagen.formato == formato_host &&
+        r.imagen.octavos == octavos) {
       if (r.formato_guest != formato || r.imagen.intercambio_rb != intercambio_rb) {
         CambianTexturas(base, base + 1);  // changes the swizzle it is sampled with
       }
@@ -1586,7 +1680,8 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
     SombraMinimoResueltaEscrita(base);
     if (auto vuelta = resueltas_otras_.find(
             ClaveOtra(base, ancho, alto, profundidad, formato_host == DkImageFormat_RGBA16_Float));
-        vuelta != resueltas_otras_.end() && vuelta->second.imagen.formato == formato_host) {
+        vuelta != resueltas_otras_.end() && vuelta->second.imagen.formato == formato_host &&
+        vuelta->second.imagen.octavos == octavos) {
       Resuelta& de_vuelta = resueltas_.emplace(base, std::move(vuelta->second)).first->second;
       resueltas_otras_.erase(vuelta);
       if (de_vuelta.formato_guest != formato || de_vuelta.imagen.intercambio_rb != intercambio_rb) {
@@ -1610,6 +1705,9 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
   }
   r.formato_guest = formato;
   r.imagen.intercambio_rb = intercambio_rb;
+  r.imagen.octavos = octavos;
+  r.imagen.ancho_juego = ancho_juego;
+  r.imagen.alto_juego = alto_juego;
   REXLOG_CAT_INFO(rex::log::deko, "[deko3d] textura resuelta en {:08X}, {}x{}, formato {}{}", base, ancho, alto, formato,
               profundidad ? " (profundidad)" : "");
   CambianTexturas(base, base + 1);  // that address is now sampled from the resolved texture
@@ -1638,13 +1736,16 @@ const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion) {
 
 const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion, uint32_t ancho, uint32_t alto) {
   const ImagenDk* actual = TexturaResuelta(direccion);
-  if (resueltas_otras_.empty() || (actual && actual->ancho == ancho && actual->alto == alto)) {
+  if (resueltas_otras_.empty() || (actual && actual->ancho_juego == ancho && actual->alto_juego == alto)) {
     return actual;
   }
   // The texture's size may be its pitch-aligned width: the smallest kept image that covers it, of those written.
   const ImagenDk* mejor = nullptr;
   auto considerar = [&](const ImagenDk& i) {
-    if (i.ancho >= ancho && i.alto >= alto && (!mejor || uint64_t(i.ancho) * i.alto < uint64_t(mejor->ancho) * mejor->alto)) {
+    if (i.ancho_juego >= ancho && i.alto_juego >= alto &&
+        (!mejor || uint64_t(i.ancho_juego) * i.alto_juego < uint64_t(mejor->ancho_juego) * mejor->alto_juego ||
+         // The same picture at two scales (gpu.deko.escena_octavos = 0): the one written last.
+         (i.ancho_juego == mejor->ancho_juego && i.alto_juego == mejor->alto_juego && i.escritura > mejor->escritura))) {
       mejor = &i;
     }
   };
@@ -1664,6 +1765,9 @@ const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion, uint32_t ancho, ui
 bool RenderDk::Rechazar(uint32_t causa, const char* texto) {
   ++rechazados_;
   ++causas_[causa];
+  if (consulta_abierta_) {
+    consultas_.back().incierta = true;
+  }
   Avisar(causa, texto);
   return false;
 }
@@ -1793,7 +1897,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
     return false;
   }
   // A 4x MSAA surface's pixels are 2x2 samples of the image at twice the pitch (Dibujar): the rectangle is in pixels.
-  const uint32_t muestras = ((reg.rb_surface_info >> 16) & 0x3) == 2 ? 2 : 1;
+  uint32_t muestras = ((reg.rb_surface_info >> 16) & 0x3) == 2 ? 2 : 1;
   ImagenDk* destino_render = DestinoColor(info_color & 0xFFF, formato_color, pitch * muestras, true);
   // What a 4x pass drew there is read from its companion by the resolve (Copiar3D), or unpacked before anything else
   // reads or writes the sample-space image (TraerBaldosas, a pending clear, the band: EscribirMuestras).
@@ -1801,7 +1905,14 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
   if (!destino_render) {
     return false;
   }
-  TraerBaldosas(*destino_render, uint32_t(std::max(y1, 0)) * muestras);  // what other targets wrote over its tiles
+  // What other targets wrote over its tiles.
+  TraerBaldosas(*destino_render, Escalar(uint32_t(std::max(y1, 0)) * muestras, destino_render->octavos));
+  // The scale of a pixel, and the texels of the image to one: with one sample a pixel the image is at pixel size.
+  uint32_t octavos = destino_render->octavos;
+  if (destino_render->una_muestra && muestras == 2) {
+    octavos *= 2;
+    muestras = 1;
+  }
   DkCmdBuf cmd = nucleo_.comandos();
   if (copiar) {
     const uint32_t info_destino = reg.rb_copy_dest_info;
@@ -1816,11 +1927,12 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
     } else {
       const uint32_t pitch_destino = reg.rb_copy_dest_pitch & 0x3FFF;
       const uint32_t alto_destino = (reg.rb_copy_dest_pitch >> 16) & 0x3FFF;
-      // 4 bytes per texel: the base in multiples of 32 texels (GetResolveInfo).
+      // The base in multiples of 32 texels (GetResolveInfo).
+      const uint32_t bytes_log2 = BytesTexelCopiaLog2(formato_destino);
       const uint32_t base_x = uint32_t(x0) & ~uint32_t(31);
       const uint32_t base_y = uint32_t(y0) & ~uint32_t(31);
       const uint32_t base = reg.rb_copy_dest_base + uint32_t(DesplazamientoMosaico2D(int32_t(base_x), int32_t(base_y),
-                                                                                     pitch_destino, 2));
+                                                                                     pitch_destino, bytes_log2));
       dx = uint32_t(x0) - base_x;
       dy = uint32_t(y0) - base_y;
       base_resuelta = base & 0x1FFFFFFF;
@@ -1833,13 +1945,22 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
       const uint32_t ancho_textura =
           x0 == 0 && ancho_resolve < pitch_destino && ancho_resolve + 32 > pitch_destino ? ancho_resolve : pitch_destino;
       uint32_t filas_banda = 0;
-      if ((resuelta = BandaDe(base_resuelta, ancho_textura, alto_destino, pitch_destino, false, filas_banda))) {
+      if (bytes_log2 == 2 &&
+          (resuelta = BandaDe(base_resuelta, ancho_textura, alto_destino, pitch_destino, false, filas_banda, octavos))) {
         dy += filas_banda;  // base_resuelta is now the texture's own
       }
       if (!resuelta) {
         resuelta = ObtenerResuelta(base & 0x1FFFFFFF, ancho_textura, alto_destino, formato_destino,
-                                   (info_destino >> 24) & 0x1, false);
+                                   (info_destino >> 24) & 0x1, false, octavos);
       }
+    }
+    if (octavos != 8) {  // from here on in the images' own pixels
+      x0 = int32_t(uint32_t(x0) * octavos / 8);
+      y0 = int32_t(uint32_t(y0) * octavos / 8);
+      x1 = int32_t(Escalar(uint32_t(std::max(x1, 0)), octavos));
+      y1 = int32_t(Escalar(uint32_t(std::max(y1, 0)), octavos));
+      dx = dx * octavos / 8;
+      dy = dy * octavos / 8;
     }
     if (resuelta) {
       const uint32_t pedido_ancho = std::min(uint32_t(x1 - x0), destino_render->ancho - uint32_t(x0));
@@ -1854,7 +1975,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
                            (pedido_ancho * 4 >= cabe_ancho * 5 || pedido_alto * 4 >= cabe_alto * 5);
       // nfsmw_nativo_frontal_perezoso: the whole scene to the front buffer of the last Swap, not read back.
       const int32_t maximo_lectura = rex::x360::GetDekoSettings().leer_resueltas_texels.Get();
-      const bool se_lee = maximo_lectura > 0 && uint64_t(ancho) * alto <= uint64_t(maximo_lectura);
+      const bool se_lee = maximo_lectura > 0 && octavos == 8 && uint64_t(ancho) * alto <= uint64_t(maximo_lectura);
       // What the copy does to the values (Copiar3D): a 7e3 drawing read as 2_10_10_10 hands on its bits, and every color
       // copy scales by 2^RB_COPY_DEST_INFO.copy_dest_exp_bias (signed, bits 16-21; Halo 3 copies its 7e3 frame out
       // with -5). Either needs the 3D engine: a raw copy or the lazy front buffer would hand on the plain value.
@@ -1904,7 +2025,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
             cmd = nucleo_.comandos();
           }
           resuelta->escrita = true;
-          ++resuelta->imagen.version;
+          ++resuelta->imagen.version, resuelta->imagen.escritura = ++escrituras_;
           SombraMinimoResueltaEscrita(base_resuelta);
           ++copias_;
           LeerResuelta(reg, resuelta->imagen, x0, y0, dx, dy, w, h);
@@ -1920,7 +2041,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
         frontal_ = {true, base_resuelta, destino_render, resuelta, ancho, alto};
         frontal_obsoleta_ = 0;
         resuelta->escrita = true;
-        ++resuelta->imagen.version;
+        ++resuelta->imagen.version, resuelta->imagen.escritura = ++escrituras_;
         SombraMinimoResueltaEscrita(base_resuelta);
         ++frontales_ahorrados_;
       } else if (uint32_t(x0) < destino_render->ancho && uint32_t(y0) < destino_render->alto && ancho && alto) {
@@ -1949,7 +2070,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
           }
         }
         resuelta->escrita = true;
-        ++resuelta->imagen.version;
+        ++resuelta->imagen.version, resuelta->imagen.escritura = ++escrituras_;
         SombraMinimoResueltaEscrita(base_resuelta);
         ++copias_;
         if (encoger) {
@@ -1979,6 +2100,11 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
     borrado_previo_[destino_render->serie] = {valor, dibujados_};
     for (uint32_t j = 0; j < 4; ++j) {
       destino_render->borrado_color[j] = float((valor >> (j * 8)) & 0xFF) * (1.0f / 255.0f);
+    }
+    if (formato_color == 4 && EsDestinoFlotante(formato_color)) {  // 16_16: two signed fields over -32..32
+      destino_render->borrado_color[0] = std::max(float(int16_t(valor & 0xFFFF)) * (32.0f / 32767.0f), -32.0f);
+      destino_render->borrado_color[1] = std::max(float(int16_t((valor >> 16) & 0xFFFF)) * (32.0f / 32767.0f), -32.0f);
+      destino_render->borrado_color[2] = destino_render->borrado_color[3] = 0.0f;
     }
     // Done when the target is next bound (EmpezarPase), resolved or painted, not now: the front buffer may still be
     // painted from it, and a later clear makes this one unnecessary.
@@ -2193,10 +2319,15 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
   const uint32_t info = reg.rb_depth_info;
   ++copias_profundidad_;
   // A 4x MSAA depth buffer is the image at twice the pitch (sample space, Dibujar); the rectangle is in pixels.
-  const uint32_t muestras = ((reg.rb_surface_info >> 16) & 0x3) == 2 ? 2 : 1;
+  uint32_t muestras = ((reg.rb_surface_info >> 16) & 0x3) == 2 ? 2 : 1;
   ImagenDk* profundidad = DestinoProfundidad(info & 0xFFF, (info >> 16) & 0x1, pitch * muestras);
   if (!profundidad) {
     return;
+  }
+  uint32_t octavos = profundidad->octavos;
+  if (profundidad->una_muestra && muestras == 2) {  // the image is at pixel size
+    octavos *= 2;
+    muestras = 1;
   }
   const uint32_t pitch_destino = reg.rb_copy_dest_pitch & 0x3FFF;
   const uint32_t alto_destino = (reg.rb_copy_dest_pitch >> 16) & 0x3FFF;
@@ -2205,7 +2336,7 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
   const uint32_t base =
       (reg.rb_copy_dest_base + uint32_t(DesplazamientoMosaico2D(int32_t(base_x), int32_t(base_y), pitch_destino, 2))) &
       0x1FFFFFFF;
-  const uint32_t dx = uint32_t(x0) - base_x;
+  uint32_t dx = uint32_t(x0) - base_x;
   uint32_t dy = uint32_t(y0) - base_y;
   const uint32_t formato_textura = ((info >> 16) & 0x1) ? 23 : 22;  // k_24_8_FLOAT : k_24_8
   // Its width as for color (the pitch is padded to 32 texels; see Copiar).
@@ -2213,14 +2344,22 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
   const uint32_t ancho_textura =
       x0 == 0 && ancho_resolve < pitch_destino && ancho_resolve + 32 > pitch_destino ? ancho_resolve : pitch_destino;
   uint32_t base_textura = base, filas_banda = 0;
-  Resuelta* resuelta = BandaDe(base_textura, ancho_textura, alto_destino, pitch_destino, true, filas_banda);
+  Resuelta* resuelta = BandaDe(base_textura, ancho_textura, alto_destino, pitch_destino, true, filas_banda, octavos);
   if (resuelta) {
     dy += filas_banda;
   } else {
-    resuelta = ObtenerResuelta(base, ancho_textura, alto_destino, formato_textura, false, true);
+    resuelta = ObtenerResuelta(base, ancho_textura, alto_destino, formato_textura, false, true, octavos);
   }
   if (!resuelta) {
     return;
+  }
+  if (octavos != 8) {  // from here on in the images' own pixels
+    x0 = int32_t(uint32_t(x0) * octavos / 8);
+    y0 = int32_t(uint32_t(y0) * octavos / 8);
+    x1 = int32_t(Escalar(uint32_t(std::max(x1, 0)), octavos));
+    y1 = int32_t(Escalar(uint32_t(std::max(y1, 0)), octavos));
+    dx = dx * octavos / 8;
+    dy = dy * octavos / 8;
   }
   const uint32_t ancho_px = profundidad->ancho / muestras, alto_px = profundidad->alto / muestras;
   if (uint32_t(x0) >= ancho_px || uint32_t(y0) >= alto_px || dx >= resuelta->imagen.ancho ||
@@ -2254,7 +2393,7 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
     profundidad->contenido_invalido = true;  // its content is in the texture now
     profundidad->resuelta_base = base;
     resuelta->escrita = true;
-    ++resuelta->imagen.version;
+    ++resuelta->imagen.version, resuelta->imagen.escritura = ++escrituras_;
     SombraMinimoResueltaEscrita(base);
     SombraMinimoTrasIntercambio(*profundidad, base, borrara);
     return;
@@ -2275,7 +2414,7 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
     dkCmdBufCopyImage(nucleo_.comandos(), &origen_vista, &a, &destino_vista, &b, 0);
   }
   resuelta->escrita = true;
-  ++resuelta->imagen.version;
+  ++resuelta->imagen.version, resuelta->imagen.escritura = ++escrituras_;
   SombraMinimoResueltaEscrita(base);
   ++copias_;
   OlvidarEstado();
@@ -2496,10 +2635,11 @@ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, i
   // these were read back, the CPU read nothing (black scene) or, with 8-bit targets, an 8-bit layout where it
   // expected 8 bytes of half floats (a white scene).
   const bool flotante = imagen.formato == DkImageFormat_RGBA16_Float;
-  if (((reg.rb_copy_dest_info >> 7) & 0x3F) == 31) {
-    return;  // 16_16_FLOAT is 4 bytes a texel for the game and 8 here
+  const uint32_t formato = (reg.rb_copy_dest_info >> 7) & 0x3F;
+  if (formato == 31 || formato == 25 || formato == 10) {
+    return;  // 16_16_FLOAT and 16_16 are 4 bytes a texel for the game and 8 here; 8_8 is 2, and 4 here
   }
-  if (maximo <= 0 || uint64_t(ancho) * alto > uint64_t(maximo) ||
+  if (maximo <= 0 || uint64_t(ancho) * alto > uint64_t(maximo) || imagen.octavos != 8 ||
       (imagen.formato != DkImageFormat_RGBA8_Unorm && !flotante)) {
     return;
   }
@@ -2600,7 +2740,8 @@ void RenderDk::EscribirLecturas(uint32_t ranura) {
             std::swap(h[0], h[2]);
           }
           // Halo 3's exposure: the 1-row float resolves its CPU reads back. Its first texel now and then.
-          if (p.alto_destino == 1 && i == 0 && fotograma_ >= siguiente_aviso_exposicion_) {
+          if (p.alto_destino == 1 && i == 0 && fotograma_ >= siguiente_aviso_exposicion_ &&
+              rex::x360::GetDekoSettings().anotar_planos.Get()) {
             siguiente_aviso_exposicion_ = fotograma_ + 300;
             std::fprintf(stderr, "[exposicion] f%llu %08X %ux%u: %g %g %g %g\n",
                          static_cast<unsigned long long>(fotograma_), p.base, p.ancho, p.alto, MedioAFlotante(h[0]),
@@ -2763,6 +2904,26 @@ bool RenderDk::CrearShadersSalida() {
   if (!fs_estencil_exportado_valido_) {
     REXLOG_CAT_WARN(rex::log::deko, "[deko3d] sin estencil exportado ({}): la restauracion va bit a bit", exportado.log);
   }
+  std::vector<uint32_t> escalas;  // the scene's, and its 4x surfaces'
+  for (uint32_t escena = 4; escena <= 8; ++escena) {  // all of them: the setting can change while playing
+    escalas.push_back(OctavosDe(1160, escena));
+    escalas.push_back(OctavosDe(2320, escena));
+  }
+  for (const uint32_t octavos : escalas) {
+    if (octavos >= 8 || fs_estencil_escalado_valido_[octavos]) {
+      continue;
+    }
+    std::string fuente = kFsEstencilExportado;
+    const std::string_view kMitades = "(p.x / 80) * 80 + ((p.x % 80) + 40) % 80";
+    if (const size_t en = fuente.find(kMitades); en != std::string::npos) {
+      fuente.replace(en, kMitades.size(), std::format("(p.x / {0}) * {0} + ((p.x % {0}) + {1}) % {0}", 10 * octavos, 5 * octavos));
+      const deko::Compilador::Resultado r = compilador_.Compilar(false, fuente);
+      fs_estencil_escalado_valido_[octavos] =
+          r.ok && nucleo_.CargarShader(fs_estencil_escalado_[octavos], r.dksh, "estencil exportado, a escala");
+    }
+    REXLOG_CAT_INFO(rex::log::deko, "[deko3d] superficies de la escena a {}/8 de sus muestras{}", octavos,
+                    fs_estencil_escalado_valido_[octavos] ? "" : " (sin restaurar el estencil)");
+  }
   return vs_salida_valido_ && ShaderRampa(kRampaExacta) != nullptr;
 }
 
@@ -2889,6 +3050,29 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
   return true;
 }
 
+// The slowdown log (rex/diario.h): what this frame was made of, as the difference of the running totals.
+void RenderDk::ApuntarFotograma(double ms) {
+  if (!rex::diario::Toca()) {
+    return;
+  }
+  const TotalesDiario t{gpu_ns_,          nucleo_.NsEsperandoValla(), ns_grabando_,           dibujados_, copias_,
+                        texturas_subidas_, bytes_subidos_,            compilados_en_el_acto_, compilados_en_fondo_};
+  const TotalesDiario& a = diario_antes_;
+  rex::diario::Fotograma f;
+  f.ms = float(ms);
+  f.gpu_ms = float(double(t.gpu_ns - a.gpu_ns) / 1e6);
+  f.espera_gpu_ms = float(double(t.espera_ns - a.espera_ns) / 1e6);
+  f.grabar_ms = float(double(t.grabar_ns - a.grabar_ns) / 1e6);
+  f.dibujos = uint32_t(t.dibujos - a.dibujos);
+  f.copias = uint32_t(t.copias - a.copias);
+  f.texturas = uint32_t(t.texturas - a.texturas);
+  f.subidos_kb = uint32_t((t.bytes - a.bytes) >> 10);
+  f.compilados_acto = uint32_t(t.acto - a.acto);
+  f.compilados_fondo = uint32_t(t.fondo - a.fondo);
+  diario_antes_ = t;
+  rex::diario::Apuntar(f);  // the first one after a pause is only a starting point: Apuntar knows
+}
+
 bool RenderDk::Presentar(rex::gpu::Presenter* presentador, const TexturaSwap& swap, uint32_t ancho, uint32_t alto) {
   dibujos_ultimo_fotograma_ = dibujados_ - dibujados_al_swap_;
   dibujados_al_swap_ = dibujados_;
@@ -2910,6 +3094,7 @@ bool RenderDk::Presentar(rex::gpu::Presenter* presentador, const TexturaSwap& sw
     ++cubetas_swap_[cubeta];
     peor_swap_ms_ = std::max(peor_swap_ms_, ms);
     hooks_.Latido(ms);
+    ApuntarFotograma(ms);
   }
   ultimo_swap_ns_ = ahora;
   RecogerCompilaciones();
@@ -2970,8 +3155,9 @@ bool RenderDk::Presentar(rex::gpu::Presenter* presentador, const TexturaSwap& sw
   // real scene vs the empty/white one. First swaps only. No behavior change.
   {
     static int diag_pres = 0;
-    // The first swaps, then one in 300 (in game the front buffer may not be the menu's).
-    if (diag_pres < 48 || (fotograma_ % 300) == 0) {
+    // The first swaps, then one in 300 with anotar_planos (in game the front buffer may not be the menu's): some thirty
+    // writes to the SD card in a row, a hitch of 0.1 to 0.2 s every ten seconds.
+    if (diag_pres < 8 || ((fotograma_ % 300) == 0 && rex::x360::GetDekoSettings().anotar_planos.Get())) {
       ++diag_pres;
       std::fprintf(stderr,
                    "[present] fotograma %llu swap base=%08X formato %u %ux%u want=%ux%u desde_destino=%d origen=%s %ux%u "
@@ -3067,6 +3253,7 @@ bool RenderDk::Presentar(rex::gpu::Presenter* presentador, const TexturaSwap& sw
   CerrarFotogramaDeLaGuardiaDelCielo();
   SoltarTexturasSiHaceFalta();
   GuardarCacheSiHaceFalta(false);
+  AjustarEscala();
   InformePeriodico();
   return pintado;
 }
@@ -3307,7 +3494,10 @@ uint32_t RenderDk::FlujosDeExport(const uint32_t* r,
     const uint32_t base = (k[0] & 0x3FFFFFFFu) << 2;
     const uint64_t bytes = uint64_t(k[3] & 0x7FFFFFu) * BytesElementoExport((k[2] >> 8) & 0x3F);
     if (bytes && bytes <= (16u << 20) && base + bytes <= kMemoriaFisica) {
-      flujos[n++] = {base, uint32_t(bytes)};
+      const std::pair<uint32_t, uint32_t> flujo{base, uint32_t(bytes)};
+      if (std::find(flujos.begin(), flujos.begin() + n, flujo) == flujos.begin() + n) {
+        flujos[n++] = flujo;
+      }
     }
   }
   return n;
@@ -3316,7 +3506,16 @@ uint32_t RenderDk::FlujosDeExport(const uint32_t* r,
 bool RenderDk::ExportarEnCpu(const PeticionDibujo& p, uint32_t primero, uint32_t cuenta, bool& pinta) {
   const uint64_t inicio_ns = deko::AhoraNs();
   const auto& mc = p.vs_microcodigo;
-  const uint64_t clave = XXH3_64bits(mc.data(), mc.size_bytes());
+  // The whole microcode (up to 9 KB, and mostly out of the cache by then) is hashed once a shader; after that its ends
+  // are enough to tell that the shader is still the one it was.
+  const size_t extremo = std::min<size_t>(mc.size_bytes(), 64);
+  const uint64_t marca = XXH3_64bits_withSeed(mc.data(), extremo, mc.size()) ^
+                         XXH3_64bits(reinterpret_cast<const uint8_t*>(mc.data()) + mc.size_bytes() - extremo, extremo);
+  auto& [marca_vista, clave] = claves_export_[p.vs];
+  if (!clave || marca_vista != marca) {
+    marca_vista = marca;
+    clave = XXH3_64bits(mc.data(), mc.size_bytes());
+  }
   auto it = programas_export_.find(clave);
   if (it == programas_export_.end()) {
     const char* motivo = "";
@@ -3643,6 +3842,125 @@ void RenderDk::GuardarCacheSiHaceFalta(bool ya) {
   }
 }
 
+// The scene's scale as the GPU keeps up (gpu.deko.escena_octavos = 0). The game shows a picture every 33.3 ms at best, so
+// the GPU has some 31 of them. Its time was measured in play on the console: 36.2 ms a frame at 8 eighths and 23.5 at 6,
+// in the same scenes, which is about 7 ms that do not depend on the size and the rest with the area.
+void RenderDk::AjustarEscala() {
+  const int32_t pedida = rex::x360::GetDekoSettings().escena_octavos.Get();
+  if (pedida != 0) {
+    CambiarEscala(std::max(4u, uint32_t(pedida)));  // nothing if it is the one there is
+    return;
+  }
+  if (OctavosEscena() < kEscalaMinima) {
+    CambiarEscala(kEscalaMinima);
+  }
+  constexpr uint32_t kVentana = 10;  // frames measured together: a third of a second
+  constexpr double kMaximo = 31.5, kHolgura = 28.0, kFijo = 7.0;
+  const uint32_t escala = OctavosEscena();
+  ++auto_.por_escala[escala];
+  if (++auto_.fotogramas < kVentana) {
+    return;
+  }
+  const uint64_t ahora = deko::AhoraNs();
+  const double gpu = double(gpu_ns_ - auto_.gpu_ns) / 1e6 / auto_.fotogramas;
+  const double duracion = double(ahora - auto_.inicio_ns) / 1e6 / auto_.fotogramas;
+  const bool vale = auto_.inicio_ns && gpu_trabajos_ > auto_.trabajos && duracion < 150.0;  // not a load, nor a pause
+  auto_.gpu_ns = gpu_ns_;
+  auto_.trabajos = gpu_trabajos_;
+  auto_.inicio_ns = ahora;
+  auto_.fotogramas = 0;
+  if (!vale) {
+    auto_.lentas = auto_.holgadas = 0;
+    return;
+  }
+  const auto previsto = [&](uint32_t otra) {
+    return std::min(gpu, kFijo) + std::max(0.0, gpu - kFijo) * double(otra * otra) / double(escala * escala);
+  };
+  if (gpu > kMaximo && escala > kEscalaMinima) {
+    auto_.holgadas = 0;
+    if (++auto_.lentas < 2 && gpu < 38.0) {
+      return;  // one slow window can be an explosion
+    }
+    uint32_t otra = escala - 1;
+    while (otra > kEscalaMinima && previsto(otra) > kMaximo) {
+      --otra;
+    }
+    // Up a moment ago and already down again: wait longer before the next try, the change shows.
+    auto_.paciencia = auto_.subida_ns && ahora - auto_.subida_ns < 8'000'000'000ull ? std::min(auto_.paciencia * 2, 60u) : 6u;
+    CambiarEscala(otra);
+  } else if (escala < 8 && previsto(escala + 1) < kHolgura) {
+    auto_.lentas = 0;
+    if (++auto_.holgadas >= auto_.paciencia) {
+      auto_.subida_ns = ahora;
+      CambiarEscala(escala + 1);
+    }
+  } else {
+    auto_.lentas = auto_.holgadas = 0;
+  }
+}
+
+// Between two frames. The targets of the scene's widths at the scale left are put aside and those of the new one come back
+// (empty, as new ones: the game draws its frame from nothing); the resolved textures stay, each with its own scale, until
+// they are resolved again.
+void RenderDk::CambiarEscala(uint32_t octavos) {
+  const uint32_t antes = OctavosEscena();
+  auto_.lentas = auto_.holgadas = 0;
+  if (octavos == antes) {
+    return;
+  }
+  ++auto_.cambios;
+  MaterializarFrontal();  // it may still be waiting in a target of the old scale
+  AsegurarTrabajo();
+  TerminarPase();
+  OctavosEscena() = octavos;
+  std::vector<ImagenDk*> vuelven;
+  const auto cambia = [&](uint64_t clave) {  // every key ends in the pitch
+    if ((clave >> 16) & kClaseInterfaz) {
+      return false;
+    }
+    const uint32_t pitch = uint32_t(clave & 0xFFFF);
+    return OctavosDe(pitch, antes) != OctavosDe(pitch, octavos);
+  };
+  const auto cambiar = [&](std::unordered_map<uint64_t, ImagenDk>& tabla,
+                           std::array<std::unordered_map<uint64_t, ImagenDk>, 9>& aparte) {
+    for (auto it = tabla.begin(); it != tabla.end();) {
+      const auto siguiente = std::next(it);
+      if (cambia(it->first)) {
+        std::unordered_map<uint64_t, ImagenDk>& su_escala = aparte[it->second.octavos];
+        su_escala.insert(tabla.extract(it));  // the node moves, not the image: pointers to it stay good
+      }
+      it = siguiente;
+    }
+    for (std::unordered_map<uint64_t, ImagenDk>& una_escala : aparte) {
+      for (auto it = una_escala.begin(); it != una_escala.end();) {
+        const auto siguiente = std::next(it);
+        if (OctavosDe(uint32_t(it->first & 0xFFFF)) == it->second.octavos) {
+          vuelven.push_back(&tabla.insert(una_escala.extract(it)).position->second);
+        }
+        it = siguiente;
+      }
+    }
+  };
+  cambiar(destinos_, destinos_aparte_);
+  cambiar(profundidades_, profundidades_aparte_);
+  std::erase_if(propietario_, [&](const auto& par) { return cambia(par.first); });
+  for (uint64_t& dueno : dueno_baldosa_) {
+    if (dueno && cambia(dueno)) {
+      dueno = 0;
+    }
+  }
+  marcado_serie_ = ~uint64_t(0);
+  imagenes_pase_.fill(nullptr);
+  std::fill(std::begin(claves_pase_previo_), std::end(claves_pase_previo_), 0);
+  OlvidarEstado();
+  for (ImagenDk* imagen : vuelven) {
+    imagen->borrado_pendiente = false;
+    imagen->contenido_invalido = false;
+    imagen->alto_usado = 0;
+    PrepararDestino(*imagen);
+  }
+}
+
 void RenderDk::InformePeriodico() {
   const uint64_t ahora = deko::AhoraNs();
   auto tomar = [&] {
@@ -3702,6 +4020,13 @@ void RenderDk::InformePeriodico() {
   const double fotogramas = std::max(1.0, double(fotograma_ - informe_fotogramas_));
   const uint64_t dibujos = dibujados_ - informe_dibujos_;
   const deko::EstadisticasNucleo n = nucleo_.TomarEstadisticas();
+  if (EscalaAutomatica()) {
+    X360_INFORME("[deko3d] resolucion automatica: {}/8 ahora; {} fotogramas a 8/8, {} a 7/8, {} a 6/8; {} cambios, prueba a "
+                 "subir tras {} ventanas",
+                 OctavosEscena(), auto_.por_escala[8], auto_.por_escala[7], auto_.por_escala[6], auto_.cambios, auto_.paciencia);
+    auto_.cambios = 0;
+    std::fill(std::begin(auto_.por_escala), std::end(auto_.por_escala), 0u);
+  }
   X360_INFORME(
       "[deko3d] ultimos {:.0f} s: {:.1f} fotogramas/s, {:.0f} dibujos por fotograma ({} rechazados en total); GPU "
       "{:.2f} ms por fotograma ({} trabajos medidos); por fotograma: {:.1f} copias, {:.1f} borrados, {:.1f} barreras de transferencia, {:.2f} MB de subida (vertices, "
@@ -3851,7 +4176,7 @@ void RenderDk::InformePeriodico() {
         "[deko3d] geometria entre fotogramas: por fotograma {:.2f} MB sin copiar ({:.0f} de {:.0f} consultas), {:.2f} MB "
         "con huella, {:.3f} MB guardados ({:.1f} rangos), {:.1f} cambios, {:.1f} al anillo sin huella (cambiantes); "
         "{} MB de {} usados, {} rangos conocidos; {} desalojos, {} sin sitio, {} colisiones (en el intervalo); "
-        "muestreo {}: {:.0f} comprobaciones por muestra por fotograma, {} desacuerdos en total",
+        "muestreo {}: {:.0f} comprobaciones por muestra por fotograma y {:.0f} solo de los extremos, {} desacuerdos en total",
         mb(g.bytes_aciertos, a.bytes_aciertos), double(g.aciertos - a.aciertos) / fotogramas,
         double(g.consultas - a.consultas) / fotogramas, mb(g.bytes_huella, a.bytes_huella),
         mb(g.bytes_admitidos, a.bytes_admitidos), double(g.admitidas - a.admitidas) / fotogramas,
@@ -3859,7 +4184,7 @@ void RenderDk::InformePeriodico() {
         geometria_.bytes_usados() >> 20, geometria_.bytes_total() >> 20, geometria_.entradas(),
         g.desalojos - a.desalojos, g.sin_sitio - a.sin_sitio, g.colisiones - a.colisiones,
         geometria_.muestreo() ? (g.muestreos > 20000 ? "activo" : "con la guardia") : "APAGADO",
-        double(g.muestreos - a.muestreos) / fotogramas, g.desacuerdos);
+        double(g.muestreos - a.muestreos) / fotogramas, double(g.rapidos - a.rapidos) / fotogramas, g.desacuerdos);
   }
   tomar();
 }
@@ -3885,8 +4210,15 @@ void RenderDk::PerfilAlCambiarDeFotograma() {
     perfil_pendiente_ = false;
     perfil_marcas_.clear();
   }
+  int32_t cada = rex::x360::GetDekoSettings().perfil_gpu_s.Get();
+  if (rex::diario::Encendido()) {
+    cada = 30;  // the slowdown log wants to know which shaders the time goes to
+  }
+  if (cada <= 0) {
+    return;
+  }
   const uint64_t ahora = deko::AhoraNs();
-  if (ahora - perfil_ns_ >= uint64_t(rex::x360::GetDekoSettings().perfil_gpu_s.Get()) * 1'000'000'000ull) {
+  if (ahora - perfil_ns_ >= uint64_t(cada) * 1'000'000'000ull) {
     perfil_ns_ = ahora;
     perfilando_ = true;
     perfil_fotograma_ = fotograma_;
@@ -4019,7 +4351,113 @@ void RenderDk::InformeDelPerfil() {
 
 // ---- Statistics for the system's report
 
-void RenderDk::EstadisticasOclusion(uint64_t valores[5]) const { std::fill(valores, valores + 5, 0); }
+void RenderDk::EstadisticasOclusion(uint64_t valores[5]) const {
+  std::copy(oclusion_estadisticas_, oclusion_estadisticas_ + 5, valores);
+}
+
+// ---- Occlusion queries (rex/x360/deko/render.h)
+
+void RenderDk::EmpezarOclusion(uint32_t base) {
+  if (consulta_abierta_) {  // one the game never ended
+    consultas_.back().cerrada = consultas_.back().incierta = true;
+  }
+  consulta_abierta_ = rex::x360::GetDekoSettings().contar_oclusion.Get() && oclusion_bloque_;
+  if (consulta_abierta_) {
+    ConsultaOclusion c;
+    c.base = base;
+    c.serie = ++consulta_serie_;
+    consultas_.push_back(c);
+  }
+}
+
+bool RenderDk::TerminarOclusion(uint32_t base, uint64_t& muestras) {
+  muestras = 0;
+  if (!consulta_abierta_) {
+    return false;  // switched off, or an end without its beginning: the game is told "visible"
+  }
+  consulta_abierta_ = false;
+  consultas_.back().base = base;  // the structure the game reads
+  consultas_.back().cerrada = true;
+  LeerOclusionTerminada();
+  if (const auto it = oclusion_medidas_.find(base); it != oclusion_medidas_.end()) {
+    muestras = it->second;
+  }
+  ++oclusion_estadisticas_[2];
+  oclusion_estadisticas_[3] += muestras;
+  oclusion_estadisticas_[4] = std::max(oclusion_estadisticas_[4], muestras);
+  return true;
+}
+
+bool RenderDk::MarcarOclusion() {
+  TrabajoOclusion& t = oclusion_trabajos_[trabajo_ % kRanuras];
+  if (t.marcas + 2 > kMarcasOclusion) {
+    consultas_.back().incierta = true;
+    ++oclusion_estadisticas_[1];
+    return false;
+  }
+  t.trabajo = trabajo_;
+  t.pares.push_back({consultas_.back().serie, t.marcas, pase_octavos_});
+  ++consultas_.back().pares;
+  ++oclusion_estadisticas_[0];
+  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_SamplesPassed,
+                        oclusion_gpu_ + DkGpuAddr((trabajo_ % kRanuras) * kMarcasOclusion + t.marcas) * 16);
+  return true;
+}
+
+void RenderDk::CerrarMarcaOclusion() {
+  TrabajoOclusion& t = oclusion_trabajos_[trabajo_ % kRanuras];
+  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_SamplesPassed,
+                        oclusion_gpu_ + DkGpuAddr((trabajo_ % kRanuras) * kMarcasOclusion + t.marcas + 1) * 16);
+  t.marcas += 2;
+}
+
+void RenderDk::LeerOclusion(uint32_t ranura) {
+  TrabajoOclusion& t = oclusion_trabajos_[ranura];
+  if (t.pares.empty()) {
+    return;
+  }
+  const uint32_t desde = ranura * kMarcasOclusion * 16;
+  dkMemBlockFlushCpuCache(oclusion_bloque_, desde, t.marcas * 16);
+  for (const auto& [serie, marca, octavos] : t.pares) {
+    if (consultas_.empty() || serie - consultas_.front().serie >= consultas_.size()) {
+      continue;
+    }
+    ConsultaOclusion& c = consultas_[serie - consultas_.front().serie];  // the serials go one by one
+    uint64_t antes = 0, despues = 0;
+    std::memcpy(&antes, oclusion_cpu_ + desde + marca * 16, sizeof(antes));
+    std::memcpy(&despues, oclusion_cpu_ + desde + (marca + 1) * 16, sizeof(despues));
+    c.muestras += (despues - antes) * 64 / (octavos * octavos);  // the game compares it with its own sizes
+    --c.pares;
+  }
+  t.pares.clear();
+  t.marcas = 0;
+}
+
+void RenderDk::LeerOclusionTerminada() {
+  // Oldest work first; the one being recorded has no fence yet.
+  const uint64_t ultimo = trabajo_ - (nucleo_.TrabajoAbierto() ? 1 : 0);
+  for (uint64_t t = trabajo_ >= kRanuras ? trabajo_ - kRanuras + 1 : 0; t <= ultimo; ++t) {
+    const TrabajoOclusion& o = oclusion_trabajos_[t % kRanuras];
+    if (o.pares.empty() || o.trabajo != t) {
+      continue;
+    }
+    if (!nucleo_.TrabajoTerminado(t)) {
+      break;
+    }
+    LeerOclusion(uint32_t(t % kRanuras));
+  }
+  ResolverOclusion();
+}
+
+void RenderDk::ResolverOclusion() {
+  while (!consultas_.empty() && consultas_.front().cerrada && !consultas_.front().pares) {
+    const ConsultaOclusion& c = consultas_.front();
+    if (!c.incierta) {
+      oclusion_medidas_[c.base] = c.muestras;
+    }
+    consultas_.pop_front();
+  }
+}
 
 EstadisticasDibujos RenderDk::EstadisticasDeDibujos() const {
   EstadisticasDibujos e;

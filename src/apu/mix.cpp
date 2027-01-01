@@ -53,6 +53,29 @@ void RampGain(f32* planar, size_t count, f32 from, f32 to) {
   }
 }
 
+void GapCover::Played(std::span<f32, rex::apu::kAudioFrameSamples> frame) {
+  if (!playing_) {
+    RampGain(frame.data(), rex::apu::kAudioChannelSamples, 0.0f, 1.0f);
+    playing_ = true;
+  }
+  std::ranges::copy(frame, last_.begin());
+}
+
+bool GapCover::Missing(std::span<f32, rex::apu::kAudioFrameSamples> frame) {
+  if (!playing_) {
+    return false;
+  }
+  playing_ = false;
+  constexpr size_t kSamples = rex::apu::kAudioChannelSamples;
+  for (size_t channel = 0; channel < rex::apu::kAudioFrameChannels; ++channel) {
+    for (size_t n = 0; n < kSamples; ++n) {
+      frame[channel * kSamples + n] = last_[channel * kSamples + kSamples - 1 - n];
+    }
+  }
+  RampGain(frame.data(), kSamples, 1.0f, 0.0f);
+  return true;
+}
+
 void StreamGuard::Apply(std::span<f32, rex::apu::kAudioFrameSamples> frame, f64 peak_limit) {
   f32 peak = 0.0f;
   bool finite = true;

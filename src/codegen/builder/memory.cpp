@@ -672,12 +672,12 @@ bool Build<PPC_INST_STFSUX>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_LVX>(BuilderContext& ctx) {
-  // Endian swap reverses the whole vector, so builders account for it (dp3 sums yzw, not xyz)
+  // NOTE(tomc): for endian swapping, we reverse the whole vector instead of individual elements.
+  // this is accounted for in every instruction (eg. dp3 sums yzw instead of xyz)
   EmitVectorEA(ctx, "0xF");
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR({})), "
-      "simde_mm_load_si128((simde__m128i*)kVectorMaskL)));",
+      "rex::ppc::vec_reverse(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR({}))));",
       ctx.V(ctx.insn.operands[0]), ctx.EA());
   return true;
 }
@@ -687,21 +687,19 @@ bool Build<PPC_INST_LVLX>(BuilderContext& ctx) {
   EmitVectorTempEA(ctx);
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR({}.u32 & ~0xF)), "
-      "simde_mm_load_si128((simde__m128i*)&kVectorMaskL[({}.u32 & 0xF) * 16])));",
+      "rex::ppc::vec_load_left(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR({}.u32 & ~0xF)), {}.u32));",
       ctx.V(ctx.insn.operands[0]), ctx.Temp(), ctx.Temp());
   return true;
 }
 
 template <>
 bool Build<PPC_INST_LVRX>(BuilderContext& ctx) {
+  // Of an aligned address it takes nothing. That quadword may not exist (the end of a copy): read the one before.
   EmitVectorTempEA(ctx);
   ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*){}.u8, {}.u32 & 0xF ? "
-      "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR({}.u32 & ~0xF)), "
-      "simde_mm_load_si128((simde__m128i*)&kVectorMaskR[({}.u32 & 0xF) * 16])) : "
-      "simde_mm_setzero_si128());",
-      ctx.V(ctx.insn.operands[0]), ctx.Temp(), ctx.Temp(), ctx.Temp());
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::vec_load_right(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(({}.u32 - 1) & ~0xF)), {}.u32));",
+      ctx.V(ctx.insn.operands[0]), ctx.Temp(), ctx.Temp());
   return true;
 }
 
@@ -728,24 +726,24 @@ bool Build<PPC_INST_LVSR>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_STVEBX>(BuilderContext& ctx) {
   EmitVectorEA(ctx);
-  ctx.Println("\tREX_STORE_U8({}, {}.u8[15 - ({} & 0xF)]);", ctx.EA(), ctx.V(ctx.insn.operands[0]),
-              ctx.EA());
+  ctx.Println("\tREX_STORE_U8({}, rex::ppc::vec_byte_at(simde_mm_load_si128((simde__m128i*){}.u8), {}));", ctx.EA(),
+              ctx.V(ctx.insn.operands[0]), ctx.EA());
   return true;
 }
 
 template <>
 bool Build<PPC_INST_STVEHX>(BuilderContext& ctx) {
   EmitVectorEA(ctx, "0x1");
-  ctx.Println("\tREX_STORE_U16(ea, {}.u16[7 - (({} & 0xF) >> 1)]);", ctx.V(ctx.insn.operands[0]),
-              ctx.EA());
+  ctx.Println("\tREX_STORE_U16({}, rex::ppc::vec_half_at(simde_mm_load_si128((simde__m128i*){}.u8), {}));", ctx.EA(),
+              ctx.V(ctx.insn.operands[0]), ctx.EA());
   return true;
 }
 
 template <>
 bool Build<PPC_INST_STVEWX>(BuilderContext& ctx) {
   EmitVectorEA(ctx, "0x3");
-  ctx.Println("\tREX_STORE_U32(ea, {}.u32[3 - (({} & 0xF) >> 2)]);", ctx.V(ctx.insn.operands[0]),
-              ctx.EA());
+  ctx.Println("\tREX_STORE_U32({}, rex::ppc::vec_word_at(simde_mm_load_si128((simde__m128i*){}.u8), {}));", ctx.EA(),
+              ctx.V(ctx.insn.operands[0]), ctx.EA());
   return true;
 }
 
@@ -794,8 +792,7 @@ bool Build<PPC_INST_STVX>(BuilderContext& ctx) {
   EmitVectorEA(ctx, "0xF");
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*)REX_RAW_ADDR({}), "
-      "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*){}.u8), "
-      "simde_mm_load_si128((simde__m128i*)kVectorMaskL)));",
+      "rex::ppc::vec_reverse(simde_mm_load_si128((simde__m128i*){}.u8)));",
       ctx.EA(), ctx.V(ctx.insn.operands[0]));
   return true;
 }

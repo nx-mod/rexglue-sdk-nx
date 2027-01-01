@@ -44,11 +44,14 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <switch.h>
 
+#include "rex/diario.h"
+#include "rex/ui/relojes_consola.h"
 #include "rex/ui/switch_apm.h"
 #include "rex/ui/switch_saltynx.h"
 #include "rex/ui/switch_sysclk.h"
@@ -90,6 +93,7 @@ constexpr u64 kSegundoNs = 1000000000ULL;      // tick for the console overlays
 /* internal resolution published to the overlays. The game sets it when choosing the video mode. */
 std::atomic<uint32_t> g_resolucion{(1280u << 16) | 720u};
 constexpr u64 kPassiveIntervalNs = 100000000ULL;  // 100 ms, without pausing threads
+constexpr u64 kDiarioIntervalNs = 2000000ULL;     // 2 ms, with the slowdown log (see Diario)
 // Next to the rexglue logs, in <NRO folder>/logs/rex/.
 std::string StackFlagPath() {
   return std::string(RexSwitchLogDir()) + "perfil_pilas.flag";
@@ -445,30 +449,19 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
   // overclock.
   {
     static bool iniciado = false;
-    static bool hay_clkrst = false;
-    static ClkrstSession sesiones[3]{};
     static u64 mascara_nucleos = 0;
     if (!iniciado) {
       iniciado = true;
       if (R_FAILED(svcGetInfo(&mascara_nucleos, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
         mascara_nucleos = 0;
       }
-      if (R_SUCCEEDED(clkrstInitialize())) {
-        static const PcvModuleId modulos[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
-        hay_clkrst = true;
-        for (unsigned i = 0; i < 3; ++i) {
-          if (R_FAILED(clkrstOpenSession(&sesiones[i], modulos[i], 3))) {
-            hay_clkrst = false;
-          }
-        }
-      }
     }
-    u32 hz[3] = {0, 0, 0};
-    if (hay_clkrst) {
-      for (unsigned i = 0; i < 3; ++i) {
-        clkrstGetClockRate(&sesiones[i], &hz[i]);
-      }
-    }
+    // Through the one door to them: connections kept open here helped to bring pcv, and the console, down.
+    namespace consola = rex::ui::relojes_consola;
+    uint32_t hz[3] = {0, 0, 0};
+    const bool hay_clkrst = consola::Leer(consola::Modulo::kCpu, hz[0], 2000) &&
+                            consola::Leer(consola::Modulo::kGpu, hz[1], 2000) &&
+                            consola::Leer(consola::Modulo::kMemoria, hz[2], 2000);
     unsigned nucleos = 0;
     for (unsigned i = 0; i < 64; ++i) {
       nucleos += unsigned((mascara_nucleos >> i) & 1);
@@ -477,21 +470,8 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
     // 70 degrees and Erista gets there before Mariko: without this, "it is slow" cannot be told apart
     // from "it is hot". On the OLED model the board sensor reads wrong, because it sits next to the
     // charging IC.
-    static bool ts_iniciado = false;
-    static bool hay_ts = false;
-    static TsSession ts_soc{}, ts_placa{};
-    if (!ts_iniciado) {
-      ts_iniciado = true;
-      if (R_SUCCEEDED(tsInitialize())) {
-        hay_ts = R_SUCCEEDED(tsOpenSession(&ts_soc, TsDeviceCode_LocationExternal)) &&
-                 R_SUCCEEDED(tsOpenSession(&ts_placa, TsDeviceCode_LocationInternal));
-      }
-    }
     float grados_soc = 0.0f, grados_placa = 0.0f;
-    if (hay_ts) {
-      tsSessionGetTemperature(&ts_soc, &grados_soc);
-      tsSessionGetTemperature(&ts_placa, &grados_placa);
-    }
+    const bool hay_ts = consola::Temperatura(grados_soc, &grados_placa);
     std::fprintf(f,
                  "     relojes: CPU %.1f MHz, GPU %.1f MHz, memoria %.1f MHz%s | nucleos del proceso %u "
                  "(mascara 0x%llX) | SoC %.1f C, placa %.1f C%s\n",
@@ -782,6 +762,296 @@ struct TicOverlay {
   }
 };
 
+/*
+ * One stack sample of a thread. The thread is paused in between: only system calls and plain memory there, nothing that
+ * may take a lock.
+ */
+bool Muestrear(size_t idx, Handle h, Sample& out) {
+  if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
+    return false;
+  }
+  ThreadContext ctx;
+  const bool bien = R_SUCCEEDED(svcGetThreadContext3(&ctx, h));
+  if (bien) {
+    out = {};
+    out.pc = ctx.pc.x;
+    out.lr = ctx.lr;
+    out.slot = static_cast<u16>(idx);
+    out.tick = armGetSystemTick();
+    // The stack, with the thread still paused: it is our own memory and
+    // there are no locks. Only frames within the region of its sp.
+    MemoryInfo smi;
+    u32 spi = 0;
+    if (R_SUCCEEDED(svcQueryMemory(&smi, &spi, ctx.sp)) && (smi.perm & Perm_R)) {
+      const u64 lo = smi.addr, hi = smi.addr + smi.size;
+      u64 fp = ctx.fp;
+      for (size_t k = 0; k < kFrames && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; ++k) {
+        out.frames[k] = reinterpret_cast<const u64*>(fp)[1];
+        const u64 next = reinterpret_cast<const u64*>(fp)[0];
+        if (next <= fp) {
+          break;
+        }
+        fp = next;
+      }
+    }
+  }
+  svcSetThreadActivity(h, ThreadActivity_Runnable);
+  return bien;
+}
+
+/*
+ * The slowdown log's console side (rex/diario.h finds the falls; here, who was busy meanwhile). It turns on and off
+ * while playing. Every 2 ms one of the threads that use the CPU is sampled, in turn: with six of them, 80 samples a
+ * second each, which is plenty over a fall and costs one or two per cent of a core. The samples of the last minute stay
+ * in g_samples as a ring, so what happened before the fall is there too. With perfil_pilas.flag the 1 ms sampler owns
+ * g_samples and this one reads from it.
+ */
+class Diario {
+ public:
+  explicit Diario(bool muestras_ajenas) : muestras_ajenas_(muestras_ajenas) {}
+
+  void Paso() {
+    const u64 ahora = rex::diario::AhoraNs();
+    rex::diario::Fotograma f;
+    bool nuevos = false;
+    while (rex::diario::Siguiente(f)) {
+      detector_.Nuevo(f);
+      nuevos = true;
+    }
+    if (nuevos) {
+      ultimo_fotograma_ = ahora;
+    }
+    rex::diario::Suceso s;
+    while (detector_.Tomar(s)) {
+      Escribir(s);
+    }
+    if (rex::diario::TomarMarca() && detector_.Marca(s)) {
+      Escribir(s);
+    }
+    // Nothing presented for a while: the menu is open or the game is in the background. What was gathered stays.
+    if (ahora - ultimo_fotograma_ > 1'000'000'000ull) {
+      return;
+    }
+    if (ahora - ultima_foto_ >= 500'000'000ull) {
+      ultima_foto_ = ahora;
+      Fotografiar(ahora);
+    }
+    if (!muestras_ajenas_) {
+      for (size_t i = 0; i < kMaxThreads; ++i) {
+        turno_ = (turno_ + 1) % kMaxThreads;
+        const Handle h = g_slots[turno_].handle.load();
+        if (!h || !ocupado_[turno_]) {
+          continue;
+        }
+        if (Muestrear(turno_, h, g_samples[muestras_ % kMaxSamples])) {
+          ++muestras_;
+        }
+        break;
+      }
+    }
+  }
+
+ private:
+  // CPU time of every thread and the console's clocks, twice a second.
+  struct Foto {
+    u64 ns = 0;
+    rex::diario::Consola consola;
+    u32 hilo[kMaxThreads]{};
+    u64 tics[kMaxThreads]{};
+  };
+  static constexpr size_t kFotos = 80;  // forty seconds
+
+  void Fotografiar(u64 ahora) {
+    if (fotos_.empty()) {
+      fotos_.resize(kFotos);
+    }
+    const Foto* antes = tomadas_ ? &fotos_[(tomadas_ - 1) % kFotos] : nullptr;
+    Foto foto;
+    foto.ns = ahora;
+    LeerConsola(foto.consola);
+    const double tics_intervalo = antes ? double(ahora - antes->ns) * double(armGetSystemTickFreq()) / 1e9 : 0;
+    for (size_t i = 0; i < kMaxThreads; ++i) {
+      const u32 h = g_slots[i].handle.load();
+      ocupado_[i] = false;
+      if (!h || R_FAILED(svcGetInfo(&foto.tics[i], InfoType_ThreadTickCount, h, UINT64_MAX))) {
+        continue;
+      }
+      foto.hilo[i] = h;
+      // Busy: 4 % of a core over the last half second. New ones too, until the next look.
+      ocupado_[i] = !antes || antes->hilo[i] != h || double(foto.tics[i] - antes->tics[i]) > 0.04 * tics_intervalo;
+    }
+    fotos_[tomadas_++ % kFotos] = foto;
+  }
+
+  void LeerConsola(rex::diario::Consola& c) {
+    // Every two seconds is enough for these, and each look is a connection to the system.
+    namespace consola = rex::ui::relojes_consola;
+    uint32_t hz = 0;
+    if (consola::Leer(consola::Modulo::kCpu, hz, 2000)) {
+      c.cpu_mhz = int(hz / 1000000u);
+    }
+    if (consola::Leer(consola::Modulo::kGpu, hz, 2000)) {
+      c.gpu_mhz = int(hz / 1000000u);
+    }
+    float grados = 0;
+    if (consola::Temperatura(grados, nullptr, 2000)) {
+      c.grados = double(grados);
+    }
+    c.sobremesa = appletGetOperationMode() == AppletOperationMode_Console;
+  }
+
+  // The look nearest to a moment.
+  const Foto* Cerca(u64 ns) const {
+    const Foto* mejor = nullptr;
+    u64 distancia = UINT64_MAX;
+    for (size_t i = 0; i < std::min(tomadas_, kFotos); ++i) {
+      const u64 d = fotos_[i].ns > ns ? fotos_[i].ns - ns : ns - fotos_[i].ns;
+      if (d < distancia) {
+        distancia = d;
+        mejor = &fotos_[i];
+      }
+    }
+    return mejor;
+  }
+
+  // % of a core between two looks, -1 if there is no telling.
+  static double Uso(const Foto* a, const Foto* b, size_t i) {
+    if (!a || !b || b->ns <= a->ns || !b->hilo[i] || a->hilo[i] != b->hilo[i]) {
+      return -1;
+    }
+    return double(b->tics[i] - a->tics[i]) * 1e9 / double(armGetSystemTickFreq()) * 100.0 / double(b->ns - a->ns);
+  }
+
+  void Escribir(const rex::diario::Suceso& s) {
+    if (escritos_ >= kMaximo) {
+      return;  // the first two hundred tell enough, and the card is the player's
+    }
+    const Foto *a0 = Cerca(s.antes_ns), *a1 = Cerca(s.desde_ns), *b1 = Cerca(s.hasta_ns);
+    const Foto* b0 = a1;
+    if (b0 == b1 && tomadas_ > 1) {  // a hitch, shorter than the time between two looks
+      b0 = Cerca(s.hasta_ns > 1'000'000'000ull ? s.hasta_ns - 1'000'000'000ull : 0);
+    }
+    // The clocks in the middle of each, not where one becomes the other.
+    const u64 un_segundo = 1'000'000'000ull;
+    const Foto* c0 = Cerca(std::max(s.antes_ns, s.desde_ns > un_segundo ? s.desde_ns - un_segundo : 0));
+    const Foto* c1 = Cerca(s.desde_ns + (s.hasta_ns - s.desde_ns) / 2);
+    const rex::diario::Consola nada;
+    std::vector<std::pair<size_t, rex::diario::Hilo>> hilos;
+    for (size_t i = 0; i < kMaxThreads; ++i) {
+      rex::diario::Hilo h{g_slots[i].name[0] ? g_slots[i].name : "?", Uso(a0, a1, i), Uso(b0, b1, i)};
+      if (h.cpu >= 4 || h.cpu_antes >= 4) {
+        hilos.emplace_back(i, std::move(h));
+      }
+    }
+    std::sort(hilos.begin(), hilos.end(), [](const auto& x, const auto& y) { return x.second.cpu > y.second.cpu; });
+    if (hilos.size() > 8) {
+      hilos.resize(8);
+    }
+    std::vector<rex::diario::Hilo> solo;
+    for (const auto& h : hilos) {
+      solo.push_back(h.second);
+    }
+
+    const std::string ruta = std::string(RexSwitchLogDir()) + "ralentissements.log";
+    FILE* f = nullptr;
+    if (!escritos_) {  // the session before stays, in case the game was started again before looking
+      const std::string anterior = std::string(RexSwitchLogDir()) + "ralentissements-avant.log";
+      std::remove(anterior.c_str());
+      std::rename(ruta.c_str(), anterior.c_str());
+      f = std::fopen(ruta.c_str(), "w");
+      if (f) {
+        std::fprintf(f, "Journal des ralentissements. Pour chaque fil : son processeur (%% d'un coeur) avant -> ici, puis "
+                        "ou il etait.\n\n");
+      }
+    } else {
+      f = std::fopen(ruta.c_str(), "a");
+    }
+    if (!f) {
+      return;
+    }
+    ++escritos_;
+    std::fputs(rex::diario::Texto(escritos_, s, detector_, c0 ? c0->consola : nada, c1 ? c1->consola : nada, solo,
+                                  inicio_ns_)
+                   .c_str(),
+               f);
+    for (size_t k = 0; k < hilos.size(); ++k) {
+      Pilas(f, hilos[k].first, hilos[k].second, s, k < 3 ? 80 : 15);
+    }
+    std::fputc('\n', f);
+    std::fclose(f);
+    rex::diario::SumarAnotado();
+  }
+
+  void Pilas(FILE* f, size_t hilo, const rex::diario::Hilo& h, const rex::diario::Suceso& s,
+             size_t lugares) const {
+    std::vector<const Sample*> v;
+    std::vector<u64> pcs;
+    size_t esperando = 0;
+    const size_t n = muestras_ajenas_ ? g_sample_count : std::min(muestras_, kMaxSamples);
+    for (size_t k = 0; k < n; ++k) {
+      const Sample& m = g_samples[k];
+      const u64 ns = armTicksToNs(m.tick);
+      if (m.slot != hilo || ns < s.desde_ns || ns > s.hasta_ns) {
+        continue;
+      }
+      v.push_back(&m);
+      if (AfterSvc(m.pc)) {
+        ++esperando;
+      } else {
+        pcs.push_back(m.pc);
+      }
+    }
+    char antes[16], ahora[16];
+    const auto uso = [](double x, char (&t)[16]) {
+      if (x < 0) {
+        std::strcpy(t, "?");
+      } else {
+        std::snprintf(t, sizeof(t), "%.0f %%", std::min(x, 999.0));
+      }
+    };
+    uso(h.cpu_antes, antes);
+    uso(h.cpu, ahora);
+    std::fprintf(f, "   fil \"%s\" : %s -> %s | %zu echantillons, %.0f %% en attente\n", h.nombre.c_str(), antes, ahora,
+                 v.size(), v.empty() ? 0.0 : double(esperando) * 100.0 / double(v.size()));
+    const auto donde = Histogram(pcs);
+    for (size_t k = 0; k < donde.size() && k < lugares; ++k) {
+      std::fprintf(f, "      %5.1f%%  pc ", double(donde[k].n) * 100.0 / double(v.size()));
+      PrintAddr(f, donde[k].addr);
+      std::fputc('\n', f);
+    }
+    std::sort(v.begin(), v.end(), [](const Sample* a, const Sample* b) {
+      return std::memcmp(a->frames, b->frames, sizeof(a->frames)) < 0;
+    });
+    std::vector<std::pair<const Sample*, u32>> pilas;
+    for (const Sample* m : v) {
+      if (pilas.empty() || std::memcmp(pilas.back().first->frames, m->frames, sizeof(m->frames)) != 0) {
+        pilas.push_back({m, 1});
+      } else {
+        ++pilas.back().second;
+      }
+    }
+    std::sort(pilas.begin(), pilas.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    for (size_t k = 0; k < pilas.size() && k < 6; ++k) {
+      std::fprintf(f, "      %5.1f%%  pile", double(pilas[k].second) * 100.0 / double(v.size()));
+      for (size_t j = 0; j < kFrames && pilas[k].first->frames[j]; ++j) {
+        std::fputs(j == 0 ? " " : " <- ", f);
+        PrintAddr(f, pilas[k].first->frames[j]);
+      }
+      std::fputc('\n', f);
+    }
+  }
+
+  static constexpr u32 kMaximo = 200;
+  const bool muestras_ajenas_;
+  const u64 inicio_ns_ = rex::diario::AhoraNs();
+  rex::diario::Detector detector_;
+  std::vector<Foto> fotos_;
+  size_t tomadas_ = 0, muestras_ = 0, turno_ = 0;
+  bool ocupado_[kMaxThreads]{};
+  u64 ultima_foto_ = 0, ultimo_fotograma_ = 0;
+  u32 escritos_ = 0;
+};
+
 void ProfilerMain(void*) {
   const u64 tick_freq = armGetSystemTickFreq();
 
@@ -830,8 +1100,13 @@ void ProfilerMain(void*) {
 
   size_t rr = 0;
   size_t mode_index = 0;
+  const auto diario = std::make_unique<Diario>(sample_stacks);
   while (true) {
-    __real_svcSleepThread(sample_stacks ? kSampleIntervalNs : kPassiveIntervalNs);
+    const bool con_diario = rex::diario::Encendido();
+    __real_svcSleepThread(sample_stacks ? kSampleIntervalNs : con_diario ? kDiarioIntervalNs : kPassiveIntervalNs);
+    if (con_diario) {
+      diario->Paso();
+    }
 
     for (size_t tries = 0; sample_stacks && tries < kMaxThreads; ++tries) {
       const size_t idx = rr;
@@ -841,36 +1116,9 @@ void ProfilerMain(void*) {
       if (!h || !s.busy) {
         continue;
       }
-      if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
-        break;
+      if (g_sample_count < kMaxSamples && Muestrear(idx, h, g_samples[g_sample_count])) {
+        ++g_sample_count;
       }
-      ThreadContext ctx;
-      const Result rc = svcGetThreadContext3(&ctx, h);
-      if (R_SUCCEEDED(rc) && g_sample_count < kMaxSamples) {
-        Sample& out = g_samples[g_sample_count++];
-        out = {};
-        out.pc = ctx.pc.x;
-        out.lr = ctx.lr;
-        out.slot = static_cast<u16>(idx);
-        out.tick = armGetSystemTick();
-        // The stack, with the thread still paused: it is our own memory and
-        // there are no locks. Only frames within the region of its sp.
-        MemoryInfo smi;
-        u32 spi = 0;
-        if (R_SUCCEEDED(svcQueryMemory(&smi, &spi, ctx.sp)) && (smi.perm & Perm_R)) {
-          const u64 lo = smi.addr, hi = smi.addr + smi.size;
-          u64 fp = ctx.fp;
-          for (size_t k = 0; k < kFrames && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; ++k) {
-            out.frames[k] = reinterpret_cast<const u64*>(fp)[1];
-            const u64 next = reinterpret_cast<const u64*>(fp)[0];
-            if (next <= fp) {
-              break;
-            }
-            fp = next;
-          }
-        }
-      }
-      svcSetThreadActivity(h, ThreadActivity_Runnable);
       break;
     }
 
@@ -905,7 +1153,7 @@ __attribute__((constructor(102))) void StartProfiler() {
   std::strncpy(g_slots[0].name, "main (interfaz)", sizeof(g_slots[0].name) - 1);
   // 0x2A: above everything in the game (audio runs at 0x2B), so the samples
   // are taken on time. It sleeps almost all the time.
-  if (R_SUCCEEDED(__real_threadCreate(&g_thread, ProfilerMain, nullptr, nullptr, 0x10000, 0x2A,
+  if (R_SUCCEEDED(__real_threadCreate(&g_thread, ProfilerMain, nullptr, nullptr, 0x20000, 0x2A,
                                       -2))) {
     threadStart(&g_thread);
   }

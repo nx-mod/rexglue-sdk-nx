@@ -48,6 +48,13 @@ struct EntradaShader {
   // GLSL the game translated at run time (XenosRecomp's XENOS_GLSL mode, its prelude included, no #version). When it
   // is not empty the renderer compiles it with uam instead of `spirv` (rex/ui/deko3d/glsl.h, GlslDeTraductor).
   std::string glsl;
+  // The renderer's own record of this shader, so that a draw does not look it up. Valid while `dueno` is this entry: a copy
+  // of the entry is another shader to the renderer.
+  struct DelRenderizador {
+    const EntradaShader* dueno = nullptr;
+    void* datos = nullptr;
+  };
+  mutable DelRenderizador renderizador;
 };
 
 }  // namespace rex::x360

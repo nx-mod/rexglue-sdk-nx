@@ -21,11 +21,17 @@ void RexSwitchApmPedirGpuMhz(int mhz);
 void RexSwitchApmPermitirRam1600(int permitir);
 
 /*
- * Requests the profile. Does nothing if 0 was requested, if the console is docked, or if it was
- * already called. If the configuration does not exist in this firmware, apm returns an error and
+ * Requests the profile. Does nothing if 0 was requested, if the console is docked (it may be called
+ * again once it is not), or if it was already requested. It takes about 1.5 s: not on a game thread. If the configuration does not exist in this firmware, apm returns an error and
  * changes nothing.
  */
 void RexSwitchApmAplicar(void);
+
+/*
+ * Puts back the configuration the console had before RexSwitchApmAplicar, which can then be called again. Not on a
+ * game thread. Does nothing if nothing was changed.
+ */
+void RexSwitchApmRestaurar(void);
 
 /*
  * One tick per second from the profile thread. If the memory clock went up on its own after the
@@ -34,6 +40,12 @@ void RexSwitchApmAplicar(void);
  * not even open clkrst, if nothing was changed.
  */
 void RexSwitchApmVigilar(void);
+
+/*
+ * Stops the watchdog while the system's loading boost is on (appletSetCpuBoostMode), which sets a
+ * memory clock of its own. Resume it a second or two after the boost ends.
+ */
+void RexSwitchApmPausarVigilancia(int pausa);
 
 #ifdef __cplusplus
 }

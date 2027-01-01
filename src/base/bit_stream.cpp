@@ -19,6 +19,34 @@
 
 namespace rex {
 
+namespace {
+// The 64 bits from `byte` on, big endian, touching only the stream's own bytes: those past its end read as 0. A plain
+// 8-byte load of a packet's last bits reads beyond it, and an XMA packet can end where the guest's mapped memory does
+// (Halo 3 on the console: data abort in the XMA decoder's thread, 7 bytes before the end of a 2 KB packet).
+u64 LoadWithin(const u8* buffer, size_t byte, size_t size_bits) {
+  const size_t size_bytes = (size_bits + 7) >> 3;
+  if (byte + 8 <= size_bytes) {
+    return memory::load<be_u64>(buffer + byte);
+  }
+  u64 bits = 0;
+  for (size_t i = 0; i < 8 && byte + i < size_bytes; ++i) {
+    bits |= u64(buffer[byte + i]) << (56 - i * 8);
+  }
+  return bits;
+}
+
+void StoreWithin(u8* buffer, size_t byte, size_t size_bits, u64 bits) {
+  const size_t size_bytes = (size_bits + 7) >> 3;
+  if (byte + 8 <= size_bytes) {
+    memory::store(buffer + byte, be_u64(bits));
+    return;
+  }
+  for (size_t i = 0; i < 8 && byte + i < size_bytes; ++i) {
+    buffer[byte + i] = u8(bits >> (56 - i * 8));
+  }
+}
+}  // namespace
+
 memory::BitStream::BitStream(u8* buffer, size_t size_in_bits)
     : buffer_(buffer), size_bits_(size_in_bits) {}
 
@@ -42,7 +70,7 @@ u64 memory::BitStream::Peek(size_t num_bits) {
   size_t offset_bytes = offset_bits_ >> 3;
   size_t rel_offset_bits = offset_bits_ - (offset_bytes << 3);
 
-  u64 bits = memory::load<be_u64>(buffer_ + offset_bytes);
+  u64 bits = LoadWithin(buffer_, offset_bytes, size_bits_);
 
   bits >>= 64 - (rel_offset_bits + num_bits);
 
@@ -71,13 +99,13 @@ bool memory::BitStream::Write(u64 val, size_t num_bits) {
 
   val <<= 64 - (rel_offset_bits + num_bits);
 
-  u64 bits = memory::load<be_u64>(buffer_ + offset_bytes);
+  u64 bits = LoadWithin(buffer_, offset_bytes, size_bits_);
 
   bits &= mask;
 
   bits |= val;
 
-  memory::store(buffer_ + offset_bytes, be_u64(bits));
+  StoreWithin(buffer_, offset_bytes, size_bits_, bits);
 
   Advance(num_bits);
 

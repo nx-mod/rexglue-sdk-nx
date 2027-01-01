@@ -20,6 +20,7 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <algorithm>
 #include "codegen/nv50_ir_util.h"
 
 namespace nv50_ir {
@@ -88,137 +89,104 @@ Stack::moveTo(Stack& that)
    this->size = 0;
 }
 
-Interval::Interval(const Interval& that) : head(NULL), tail(NULL)
+std::vector<Interval::Range>::const_iterator
+Interval::endingFrom(int pos) const
 {
-   this->insert(that);
+   return std::lower_bound(ranges.begin(), ranges.end(), pos,
+                           [](const Range &r, int p) { return r.end < p; });
 }
 
-Interval::~Interval()
+std::vector<Interval::Range>::const_iterator
+Interval::endingAfter(int pos) const
 {
-   clear();
-}
-
-void
-Interval::clear()
-{
-   for (Range *next, *r = head; r; r = next) {
-      next = r->next;
-      delete r;
-   }
-   head = tail = NULL;
+   return std::upper_bound(ranges.begin(), ranges.end(), pos,
+                           [](int p, const Range &r) { return p < r.end; });
 }
 
 bool
 Interval::extend(int a, int b)
 {
-   Range *r, **nextp = &head;
-
    // NOTE: we need empty intervals for fixed registers
-   // if (a == b)
-   //   return false;
    assert(a <= b);
 
-   for (r = head; r; r = r->next) {
-      if (b < r->bgn)
-         break; // insert before
-      if (a > r->end) {
-         // insert after
-         nextp = &r->next;
-         continue;
-      }
-
-      // overlap
-      if (a < r->bgn) {
-         r->bgn = a;
-         if (b > r->end)
-            r->end = b;
-         r->coalesce(&tail);
-         return true;
-      }
-      if (b > r->end) {
-         r->end = b;
-         r->coalesce(&tail);
-         return true;
-      }
-      assert(a >= r->bgn);
-      assert(b <= r->end);
+   std::vector<Range>::iterator r = ranges.begin() + (endingFrom(a) - ranges.begin());
+   if (r == ranges.end() || b < r->bgn) {
+      ranges.insert(r, Range(a, b));
       return true;
    }
 
-   (*nextp) = new Range(a, b);
-   (*nextp)->next = r;
-
-   for (r = (*nextp); r->next; r = r->next);
-   tail = r;
+   // they touch or cross
+   if (a < r->bgn)
+      r->bgn = a;
+   if (b > r->end) {
+      r->end = b;
+      std::vector<Range>::iterator n = r + 1;
+      while (n != ranges.end() && r->end >= n->bgn) {
+         r->end = MAX2(r->end, n->end);
+         ++n;
+      }
+      ranges.erase(r + 1, n);
+   }
    return true;
 }
 
 bool Interval::contains(int pos) const
 {
-   for (Range *r = head; r && r->bgn <= pos; r = r->next)
-      if (r->end > pos)
-         return true;
-   return false;
+   const std::vector<Range>::const_iterator r = endingAfter(pos);
+   return r != ranges.end() && r->bgn <= pos;
 }
 
 bool Interval::overlaps(const Interval &that) const
 {
-#if 1
-   Range *a = this->head;
-   Range *b = that.head;
+   if (ranges.empty() || that.ranges.empty() || end() <= that.begin() || that.end() <= begin())
+      return false;
 
-   while (a && b) {
+   std::vector<Range>::const_iterator a = endingAfter(that.begin());
+   std::vector<Range>::const_iterator b = that.endingAfter(begin());
+
+   while (a != ranges.end() && b != that.ranges.end()) {
       if (b->bgn < a->end &&
           b->end > a->bgn)
          return true;
       if (a->end <= b->bgn)
-         a = a->next;
+         ++a;
       else
-         b = b->next;
+         ++b;
    }
-#else
-   for (Range *rA = this->head; rA; rA = rA->next)
-      for (Range *rB = iv.head; rB; rB = rB->next)
-         if (rB->bgn < rA->end &&
-             rB->end > rA->bgn)
-            return true;
-#endif
    return false;
 }
 
 void Interval::insert(const Interval &that)
 {
-   for (Range *r = that.head; r; r = r->next)
-      this->extend(r->bgn, r->end);
+   if (ranges.empty()) {
+      ranges = that.ranges;
+      return;
+   }
+   for (size_t i = 0; i < that.ranges.size(); ++i)
+      extend(that.ranges[i].bgn, that.ranges[i].end);
 }
 
 void Interval::unify(Interval &that)
 {
    assert(this != &that);
-   for (Range *next, *r = that.head; r; r = next) {
-      next = r->next;
-      this->extend(r->bgn, r->end);
-      delete r;
-   }
-   that.head = NULL;
+   insert(that);
+   that.clear();
 }
 
 int Interval::length() const
 {
    int len = 0;
-   for (Range *r = head; r; r = r->next)
-      len += r->bgn - r->end;
+   for (size_t i = 0; i < ranges.size(); ++i)
+      len += ranges[i].bgn - ranges[i].end;
    return len;
 }
 
 void Interval::print() const
 {
-   if (!head)
-      return;
-   INFO("[%i %i)", head->bgn, head->end);
-   for (const Range *r = head->next; r; r = r->next)
-      INFO(" [%i %i)", r->bgn, r->end);
-   INFO("\n");
+   for (size_t i = 0; i < ranges.size(); ++i)
+      INFO("%s[%i %i)", i ? " " : "", ranges[i].bgn, ranges[i].end);
+   if (!ranges.empty())
+      INFO("\n");
 }
 
 void

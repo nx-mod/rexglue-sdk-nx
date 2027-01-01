@@ -8,6 +8,7 @@
 #include <system_error>
 #include <vector>
 
+#include <rex/diario.h>
 #include <rex/types.h>
 #include <rex/filesystem/file_system_error.h>
 #include <rex/filesystem/file_stat.h>
@@ -242,6 +243,7 @@ Result<std::unique_ptr<NodeStream>> HostLayer::Open(std::string_view path, Acces
     }
     return Err<std::unique_ptr<NodeStream>>(file.error());
   }
+  rex::diario::Fichero(string::utf8_find_name_from_guest_path(path));
   return std::unique_ptr<NodeStream>(std::make_unique<HostStream>(
       access, std::move(*file), !writable_ && !CanWrite(access) && !CanSetLength(access)));
 }

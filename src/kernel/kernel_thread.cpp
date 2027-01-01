@@ -1153,7 +1153,16 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
       // A thread below the normal guest priority sleeps instead of yielding. The guest scale puts
       // normal at 0, unlike the host values of rex::platform::ThreadPriority.
       if (priority_ < 0) {
-        rex::platform::SleepFor(std::chrono::microseconds(100));
+        // One that polls (it comes back within 50 us, having done nothing) sleeps longer each time, up to half a
+        // millisecond: Halo 3's worker thread polled 5000 times a second and took a quarter of one of the
+        // Switch's three cores to do it.
+        static thread_local std::chrono::steady_clock::time_point ultima{};
+        static thread_local u32 seguidas = 0;
+        const auto ahora = std::chrono::steady_clock::now();
+        seguidas = ahora - ultima < std::chrono::microseconds(50) ? seguidas + 1 : 0;
+        rex::platform::SleepFor(
+            std::chrono::microseconds(seguidas < 4 ? 100 : seguidas < 12 ? 250 : 500));
+        ultima = std::chrono::steady_clock::now();
       } else {
         rex::platform::MaybeYield();
       }

@@ -123,6 +123,8 @@ class XMADecoder {
   /** Contexts a kick enabled and the worker has not reached yet, one bit each. */
   std::array<std::atomic<u32>, kContextCount / 32> pending_{};
   BitMap context_bitmap_;
+  std::atomic<bool> asleep_{false}; /**< The worker is about to wait on work_event_, or does. */
+  std::atomic<u32> late_decodes_{0}; /**< Requests the title's thread decoded, the worker being late. */
 
   u32 context_data_first_ptr_ = 0;
   u32 context_data_last_ptr_ = 0;

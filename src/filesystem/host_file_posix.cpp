@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <rex/chrono.h>
+#include <rex/diario.h>
 #include <rex/platform.h>
 #include <rex/filesystem/file_system_error.h>
 #include <rex/filesystem/file_open.h>
@@ -148,6 +149,8 @@ Result<size_t> HostFile::Read(u64 offset, std::span<u8> buffer) {
   // A large read can come back short before the end of the file. The pieces also let other threads
   // use the device in between.
   constexpr size_t kMaxPiece = 4 * 1024 * 1024;
+  const bool medir = rex::diario::Encendido();
+  const u64 antes = medir ? rex::diario::AhoraNs() : 0;
   size_t total = 0;
   while (total < buffer.size()) {
     const ssize_t count = pread(native_, buffer.data() + total,
@@ -163,6 +166,10 @@ Result<size_t> HostFile::Read(u64 offset, std::span<u8> buffer) {
       break;
     }
     total += static_cast<size_t>(count);
+  }
+  rex::diario::ContarLeidos(total);
+  if (medir && total) {
+    rex::diario::Lectura(total, rex::diario::AhoraNs() - antes);
   }
   return total;
 }

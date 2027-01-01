@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <span>
 
@@ -75,6 +76,22 @@ void MixStereo(f32* output, const f32* planar, size_t count, const StereoWeights
  * @param to The level on the last sample.
  */
 void RampGain(f32* planar, size_t count, f32 from, f32 to);
+
+/**
+ * Hides the hole of a stream that has nothing for a period: the last frame played backwards and faded out, so the wave
+ * goes on from where it was instead of stepping to zero, and the first frame after it comes in from zero.
+ */
+class GapCover {
+ public:
+  /** A frame that plays. */
+  void Played(std::span<f32, rex::apu::kAudioFrameSamples> frame);
+  /** A period with none: fills the frame, false when there is only silence left. */
+  bool Missing(std::span<f32, rex::apu::kAudioFrameSamples> frame);
+
+ private:
+  std::array<f32, rex::apu::kAudioFrameSamples> last_{};
+  bool playing_ = false;
+};
 
 /**
  * Silences a stream whose samples are not finite or stay over the peak limit for kPeakPeriods

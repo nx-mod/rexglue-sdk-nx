@@ -9,11 +9,13 @@
  *   L + R + Right  F4   settings
  *   L + R + Down   `    console
  *   L + R + Left   F7   achievements
+ *   L + R + Plus   F10  the title's own menu, if it has one (the title sees Plus too, so it pauses)
  *
  * A finger on the screen is the left mouse button.
  */
 
 #include <array>
+#include <cstdio>
 #include <format>
 #include <memory>
 
@@ -54,11 +56,12 @@ struct Shortcut {
 };
 
 constexpr ::u64 kShortcutHold = HidNpadButton_L | HidNpadButton_R;
-constexpr std::array<Shortcut, 4> kShortcuts = {{
+constexpr std::array<Shortcut, 5> kShortcuts = {{
     {HidNpadButton_Up, VirtualKey::kF3},
     {HidNpadButton_Right, VirtualKey::kF4},
     {HidNpadButton_Down, VirtualKey::kOem3},
     {HidNpadButton_Left, VirtualKey::kF7},
+    {HidNpadButton_Plus, VirtualKey::kF10},
 }};
 
 /** The controller as the keys that move through the menus. */
@@ -89,6 +92,10 @@ class SwitchUIDriver final : public IUIDriver {
   std::string_view GetName() const override { return "switch"; }
 
   Result<void> Initialize(IDriverContext&) override {
+    if (appletGetAppletType() == AppletType_LibraryApplet) {
+      ExplainAlbum();
+      return Err(ErrorCategory::kPlatform, "started from the album, without enough memory");
+    }
     if (appletGetAppletType() != AppletType_Application) {
       REXUI_WARN(
           "not running as an application, about 400 MB of memory is not enough: start the "
@@ -219,6 +226,29 @@ class SwitchUIDriver final : public IUIDriver {
   void SetClipboardText(std::string_view text) override { clipboard_ = text; }
 
  private:
+  /** From the album the title would die on a black screen for lack of memory. Says what to do instead. */
+  static void ExplainAlbum() {
+    consoleInit(nullptr);
+    ::PadState pad;
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    padInitializeDefault(&pad);
+    std::printf(
+        "\n  Pas assez de memoire : ce jeu ne se lance pas depuis l'album.\n"
+        "  Maintenez R en lancant un jeu installe, puis ouvrez-le de la.\n\n"
+        "  Not enough memory: this game does not run from the album.\n"
+        "  Hold R while starting an installed game, and open it from there.\n\n\n"
+        "  A : fermer / close\n");
+    consoleUpdate(nullptr);
+    while (appletMainLoop()) {
+      padUpdate(&pad);
+      if (padGetButtonsDown(&pad) & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus)) {
+        break;
+      }
+      svcSleepThread(16'666'667);
+    }
+    consoleExit(nullptr);
+  }
+
   void SendShortcuts(IUIEventListener& listener) {
     padUpdate(&pad_);
     const ::u64 held = padGetButtons(&pad_);

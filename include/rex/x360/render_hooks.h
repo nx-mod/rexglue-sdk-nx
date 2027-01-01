@@ -21,6 +21,9 @@ struct EntradaShader;
 // next frame to stderr under that number (it survives closing the game, unlike the buffered log). 0 = nothing asked.
 inline std::atomic<int32_t> g_volcar_dibujos_captura{0};
 
+// Diagnostic: whether the frame being drawn has vehicle glass in it (Halo 3). The game reads and clears it at each Swap.
+inline std::atomic<bool> g_vidrio_dibujado{false};
+
 // A colour grade applied in the output pass. All-neutral by default (no change).
 struct PostProcess {
   bool activo = false;

@@ -20,6 +20,10 @@
 
 #include <rex/filesystem/disc_image_extract.h>
 
+#if !defined(_WIN32)
+#include <sys/statvfs.h>
+#endif
+
 #if defined(__SWITCH__)
 #include <switch.h>
 #endif
@@ -33,9 +37,12 @@ std::filesystem::path FindImage(const std::filesystem::path& folder) {
   std::error_code ec;
   std::vector<std::filesystem::path> images;
   for (const auto& e : std::filesystem::directory_iterator(folder, ec)) {
-    std::string ext = e.path().extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-    if ((ext == ".iso" || ext == ".xiso") && e.is_regular_file(ec)) {
+    std::string name = e.path().filename().string();
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    // Whole, or the first part of one cut for a FAT32 card. Not macOS's "._Halo 3.iso", which sorts before it.
+    if (!name.starts_with('.') &&
+        (name.ends_with(".iso") || name.ends_with(".xiso") || name.ends_with(".iso.00") || name.ends_with(".xiso.00")) &&
+        e.is_regular_file(ec)) {
       images.push_back(e.path());
     }
   }
@@ -50,10 +57,13 @@ class Screen {
     consoleInit(nullptr);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad_);
+    // The copy takes many minutes with nobody touching the console, which would go to sleep in the middle.
+    appletSetAutoSleepDisabled(true);
 #endif
   }
   ~Screen() {
 #if defined(__SWITCH__)
+    appletSetAutoSleepDisabled(false);
     consoleExit(nullptr);
 #endif
   }
@@ -84,6 +94,18 @@ class Screen {
 #endif
 };
 
+// Bytes free where `folder` is, or UINT64_MAX if the system does not say. Not std::filesystem::space, which the
+// Switch's library does not implement.
+uint64_t FreeBytes([[maybe_unused]] const std::filesystem::path& folder) {
+#if !defined(_WIN32)
+  struct statvfs s {};
+  if (statvfs(folder.string().c_str(), &s) == 0 && s.f_frsize) {
+    return uint64_t(s.f_bavail) * uint64_t(s.f_frsize);
+  }
+#endif
+  return UINT64_MAX;
+}
+
 }  // namespace
 
 const std::string& Summary() { return g_summary; }
@@ -112,7 +134,16 @@ std::filesystem::path ExtractIfNeeded(const std::filesystem::path& folder, const
   const auto started = std::chrono::steady_clock::now();
   DiscExtractOptions extract;
   extract.skip = options.skip;
+  // Said before copying for a quarter of an hour, not after. A resumed copy has part of it there already.
+  const uint64_t free_bytes = resuming ? UINT64_MAX : FreeBytes(folder);
+  std::string no_room;
   extract.progress = [&](const DiscExtractProgress& p) {
+    if (free_bytes < p.total) {
+      std::snprintf(line, sizeof(line), "the SD card has %.1f GB free and the game takes %.1f GB, besides the image",
+                    double(free_bytes) / 1e9, double(p.total) / 1e9);
+      no_room = line;
+      return false;
+    }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     const double rate = seconds > 1 ? double(p.done) / seconds : 0;  // includes skipped files on a resume
     const double left = rate > 0 ? double(p.total - p.done) / rate : 0;
@@ -125,6 +156,11 @@ std::filesystem::path ExtractIfNeeded(const std::filesystem::path& folder, const
   };
   std::string error;
   if (!ExtractDiscImage(image, game, extract, &error)) {
+    if (!no_room.empty()) {
+      error = no_room;
+      std::filesystem::remove(game / ".extracting", ec);  // nothing was copied: the next start checks again
+      std::filesystem::remove(game, ec);                  // only if empty
+    }
     g_summary = "could not unpack " + image.filename().string() + ": " + error;
     std::snprintf(line, sizeof(line), "\n\nThe game could not be copied:\n%s\n", error.c_str());
     screen.Print(line);

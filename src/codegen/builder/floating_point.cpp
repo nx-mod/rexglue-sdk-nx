@@ -19,7 +19,7 @@ namespace rex::codegen {
 template <>
 bool Build<PPC_INST_FABS>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println("\t{}.u64 = {}.u64 & ~0x8000000000000000;", ctx.F(ctx.insn.operands[0]),
+  ctx.Println("\t{}.f64 = __builtin_fabs({}.f64);", ctx.F(ctx.insn.operands[0]),
               ctx.F(ctx.insn.operands[1]));
   return true;
 }
@@ -27,7 +27,7 @@ bool Build<PPC_INST_FABS>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_FNABS>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println("\t{}.u64 = {}.u64 | 0x8000000000000000;", ctx.F(ctx.insn.operands[0]),
+  ctx.Println("\t{}.f64 = -__builtin_fabs({}.f64);", ctx.F(ctx.insn.operands[0]),
               ctx.F(ctx.insn.operands[1]));
   return true;
 }
@@ -35,7 +35,7 @@ bool Build<PPC_INST_FNABS>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_FNEG>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println("\t{}.u64 = {}.u64 ^ 0x8000000000000000;", ctx.F(ctx.insn.operands[0]),
+  ctx.Println("\t{}.f64 = -{}.f64;", ctx.F(ctx.insn.operands[0]),
               ctx.F(ctx.insn.operands[1]));
   return true;
 }
@@ -68,11 +68,8 @@ bool Build<PPC_INST_FCTID>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_FCTIDZ>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println(
-      "\t{0}.s64 = std::isnan({1}.f64) ? i64(0x8000000000000000ULL) : "
-      "({1}.f64 >= 0x1p63) ? LLONG_MAX : "
-      "simde_mm_cvttsd_si64(simde_mm_load_sd(&{1}.f64));",
-      ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]));
+  // Saturates; a NaN gives the lowest value.
+  ctx.Println("\t{}.s64 = rex::ppc::fp_to_i64({}.f64);", ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]));
   return true;
 }
 
@@ -90,11 +87,8 @@ bool Build<PPC_INST_FCTIW>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_FCTIWZ>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println(
-      "\t{0}.s64 = std::isnan({1}.f64) ? i64(INT_MIN) : "
-      "({1}.f64 >= f64(INT_MAX)) ? INT_MAX : "
-      "simde_mm_cvttsd_si32(simde_mm_load_sd(&{1}.f64));",
-      ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]));
+  // Saturates; a NaN gives the lowest value.
+  ctx.Println("\t{}.s64 = rex::ppc::fp_to_i32({}.f64);", ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]));
   return true;
 }
 
@@ -273,7 +267,7 @@ template <>
 bool Build<PPC_INST_FRSQRTE>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
   if (ctx.GetConfig().vector_math.frsqrte == VectorMath::kFast) {
-    ctx.Println("	{}.f64 = f64(f32(1.0 / std::sqrt({}.f64)));", ctx.F(ctx.insn.operands[0]),
+    ctx.Println("	{}.f64 = f64(f32(rex::ppc::fp_rsqrt({}.f64)));", ctx.F(ctx.insn.operands[0]),
                 ctx.F(ctx.insn.operands[1]));
     return true;
   }
@@ -285,14 +279,14 @@ bool Build<PPC_INST_FRSQRTE>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_FSQRT>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println("\t{}.f64 = sqrt({}.f64);", ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]));
+  ctx.Println("\t{}.f64 = rex::ppc::fp_sqrt({}.f64);", ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_FSQRTS>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println("\t{}.f64 = f64(f32(sqrt({}.f64)));", ctx.F(ctx.insn.operands[0]),
+  ctx.Println("\t{}.f64 = double(float(rex::ppc::fp_sqrt({}.f64)));", ctx.F(ctx.insn.operands[0]),
               ctx.F(ctx.insn.operands[1]));
   return true;
 }

@@ -8,6 +8,7 @@
 #include <rex/ppc/fpu.h>
 #include <rex/ppc/stack.h>
 #include <rex/ppc/vmx.h>
+#include <rex/ppc/vmx_host.h>
 #include <rex/types.h>
 
 ## for func in functions

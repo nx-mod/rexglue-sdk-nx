@@ -4327,6 +4327,13 @@ private:
    inline bool tryReplace(Instruction **, Instruction *);
 
    DLList ops[OP_LAST + 1];
+   std::vector<int> used; // the lists with something in them (or that had it): clearing them all took 6 % of a compile
+
+   inline void keep(Instruction *i)
+   {
+      used.push_back(i->op);
+      ops[i->op].insert(i);
+   }
 };
 
 class GlobalCSE : public Pass
@@ -4514,7 +4521,7 @@ LocalCSE::visit(BasicBlock *bb)
          next = ir->next;
 
          if (ir->fixed) {
-            ops[ir->op].insert(ir);
+            keep(ir);
             continue;
          }
 
@@ -4541,12 +4548,13 @@ LocalCSE::visit(BasicBlock *bb)
          }
 
          if (ir)
-            ops[ir->op].insert(ir);
+            keep(ir);
          else
             ++replaced;
       }
-      for (unsigned int i = 0; i <= OP_LAST; ++i)
-         ops[i].clear();
+      for (size_t i = 0; i < used.size(); ++i)
+         ops[used[i]].clear();
+      used.clear();
 
    } while (replaced);
 

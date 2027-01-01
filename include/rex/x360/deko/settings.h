@@ -43,8 +43,7 @@ class DekoSettings final : public SettingOwner {
               kInitOnly);
   REX_SETTING(bool, exportacion_memoria, true,
               "Memory export (Halo 3's particles, light visibility tests, water): the vertex "
-              "shaders' writes to memory reach guest memory. false = dropped, as before",
-              kInitOnly);
+              "shaders' writes to memory reach guest memory. false = dropped, as before");
   REX_SETTING(bool, msaa_real, true,
               "4x MSAA passes drawn into real 4x images (pixel shaders once a pixel, as the Xenos) "
               "instead of straight into sample space (once a sample); the targets go back to "
@@ -125,6 +124,11 @@ class DekoSettings final : public SettingOwner {
       "deko3d: MB del anillo de subida por ranura de trabajo (vertices, indices, constantes y "
       "texturas). Si un fotograma no cabe se envia y sigue en la siguiente ranura",
       Range{8, 128}, kInitOnly);
+  REX_SETTING(bool, anotar_planos, false,
+              "Diagnostic: the flat draws in the log, their shaders' text in logs/rex, and the state of the "
+              "frame every 300 in rex_stderr.log. Each one is a write to the SD card from the drawing "
+              "thread, a hitch of 0.1 to 0.2 s",
+              kInitOnly);
   REX_SETTING(i32, perfil_gpu_s, 20,
               "deko3d: cada cuantos segundos se mide un fotograma dibujo a dibujo en la GPU (una "
               "marca de tiempo antes y despues de cada dibujo; ese fotograma va algo mas lento) "
@@ -272,9 +276,12 @@ class DekoSettings final : public SettingOwner {
               "run on the CPU, so the draws after them read what they wrote. false = on the GPU, a "
               "few frames late",
               kInitOnly);
+  REX_SETTING(bool, contar_oclusion, true,
+              "The game's occlusion queries (Halo 3 fades its light glows by them) are answered with the "
+              "samples the GPU counted, a few frames late. false = everything is visible, also "
+              "through walls");
   REX_SETTING(bool, parches, true,
-              "Triangle patches with adaptive tessellation (Halo 3's water). false = not drawn",
-              kInitOnly);
+              "Triangle patches with adaptive tessellation (Halo 3's water). false = not drawn");
   REX_SETTING(bool, exponente_texturas, true,
               "The power of two by which a texture's fetch constant scales what is read "
               "(exp_adjust), as on the Xbox 360. Needs sin_codigo_de_signos",
@@ -282,10 +289,18 @@ class DekoSettings final : public SettingOwner {
   REX_SETTING(bool, sin_codigo_de_signos, true,
               "Pixel shaders with the signed-texture code only for the draw's textures that have "
               "signs: the same image, less code. false = the general version always");
+  REX_SETTING(bool, muestras_4x, false,
+              "The scene's 4x MSAA surfaces (Halo 3's main menu, 2320 samples wide) with their four samples a pixel. "
+              "false: one, a quarter of the pixels to blend, clear and copy, without the smooth edges",
+              kInitOnly);
+  REX_SETTING(i32, escena_octavos, 8,
+              "The size the game's scene is drawn at, in eighths of its own on each side: 8 = as the Xbox 360 (1152x640 "
+              "in Halo 3), 6 = 864x480. What it reads back or draws small keeps its size. 0 = automatic: 8 down to 6 as the "
+              "GPU keeps up",
+              Range{0, 8});
   REX_SETTING(bool, anisotropico_del_juego, true,
               "The anisotropic filtering the game asks for in each texture, as on the Xbox 360. "
-              "false = trilinear",
-              kInitOnly);
+              "false = trilinear");
 };
 
 /** The settings of the process. The driver module registers them. */

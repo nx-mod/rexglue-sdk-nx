@@ -1058,13 +1058,24 @@ static u32 AcquireSpinLock(kernel::GuestAddressSpace& memory, PPCContext* ctx, X
   u32 old_irql = change_irql ? KfRaiseIrql(memory, ctx, kIRQLDispatch) : 0;
   const u32 pcr_addr = static_cast<u32>(ctx->r13.u64);
   REX_ASSERT(lock->owner_pcr.Load(std::memory_order_relaxed) != pcr_addr);
+  [[maybe_unused]] u32 tries = 0;
   for (u32 expected = 0;
        !lock->owner_pcr.CompareExchange(expected, pcr_addr, std::memory_order_acquire);
        expected = 0) {
     if (stoppable && KernelThread::IsStopPending()) {
       throw rex::ThreadStop{};
     }
+#if REX_PLATFORM_SWITCH
+    // Yielding on Horizon only lets in threads of the same priority: an owner of a lower one, waiting for this core,
+    // would never release the lock. A short look first, then a real sleep.
+    if (++tries % 128 == 0) {
+      rex::platform::SleepFor(std::chrono::microseconds(20));
+    } else {
+      __asm__ __volatile__("yield");
+    }
+#else
     rex::platform::MaybeYield();
+#endif
   }
   return old_irql;
 }

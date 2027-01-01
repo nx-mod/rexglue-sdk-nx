@@ -4,10 +4,14 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <format>
 #include <memory>
+#include <mutex>
 #include <ranges>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -252,6 +256,119 @@ void AdvanceFrameNumber() {
 bool IsInSinks() {
   return t_sinks_depth > 0;
 }
+
+#if defined(__SWITCH__)
+/**
+ * The log file, written by a thread of its own. The SD card takes 50 to 100 ms for a write now and then, and the
+ * thread that filled the file's buffer waited for it: on the drawing thread, a hitch in the picture for a line of
+ * log. Lines are only kept in memory here; the thread writes them twice a second, at once after a flush
+ * (warnings), and what is left when the file closes.
+ */
+class BackgroundFileSink final : public spdlog::sinks::base_sink<std::mutex> {
+ public:
+  explicit BackgroundFileSink(const std::filesystem::path& path) {
+    file_.open(path.native(), false);
+    writer_ = std::thread([this] { Run(); });
+  }
+
+  ~BackgroundFileSink() override {
+    {
+      std::lock_guard lock(pending_mutex_);
+      stop_ = true;
+    }
+    wake_.notify_all();
+    if (writer_.joinable()) {
+      writer_.join();
+    }
+  }
+
+  /** Waits until what was logged before is on the card. For a crash: the process may be about to end. */
+  void Drain(std::chrono::milliseconds timeout) {
+    std::unique_lock lock(pending_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      return;
+    }
+    flush_now_ = true;
+    wake_.notify_all();
+    drained_.wait_for(lock, timeout, [this] { return pending_.empty() && !writing_; });
+  }
+
+ protected:
+  void sink_it_(const spdlog::details::log_msg& message) override {
+    spdlog::memory_buf_t line;
+    formatter_->format(message, line);
+    bool full = false;
+    {
+      std::lock_guard lock(pending_mutex_);
+      if (pending_.size() < kMost) {
+        pending_.append(line.data(), line.size());
+      } else {
+        ++lost_;
+      }
+      full = pending_.size() >= kMuch;
+    }
+    if (full) {
+      wake_.notify_one();
+    }
+  }
+
+  void flush_() override {
+    {
+      std::lock_guard lock(pending_mutex_);
+      if (pending_.empty()) {
+        return;
+      }
+      flush_now_ = true;
+    }
+    wake_.notify_one();
+  }
+
+ private:
+  static constexpr size_t kMuch = 64 * 1024, kMost = 4 * 1024 * 1024;
+
+  void Run() {
+    std::string lines;
+    std::unique_lock lock(pending_mutex_);
+    for (;;) {
+      wake_.wait_for(lock, std::chrono::milliseconds(500),
+                     [this] { return stop_ || flush_now_ || pending_.size() >= kMuch; });
+      const bool last = stop_;
+      flush_now_ = false;
+      if (!pending_.empty()) {
+        lines.clear();
+        lines.swap(pending_);
+        if (const u64 lost = std::exchange(lost_, 0)) {
+          lines += std::format("({} lines of log left out: the card was too slow)\n", lost);
+        }
+        writing_ = true;
+        lock.unlock();
+        try {
+          spdlog::memory_buf_t text;
+          text.append(lines.data(), lines.data() + lines.size());
+          file_.write(text);
+          file_.flush();
+        } catch (const std::exception&) {
+          // A full card: the log ends here, the game goes on.
+        }
+        lock.lock();
+        writing_ = false;
+      }
+      drained_.notify_all();
+      if (last && pending_.empty()) {
+        return;
+      }
+    }
+  }
+
+  spdlog::details::file_helper file_;
+  std::mutex pending_mutex_;
+  std::condition_variable wake_, drained_;
+  std::string pending_;
+  u64 lost_ = 0;
+  bool stop_ = false, flush_now_ = false, writing_ = false;
+  std::thread writer_;
+};
+#endif
 
 class SinkLogger final : public spdlog::logger {
  public:
@@ -685,6 +802,11 @@ bool Logger::State::TryFlush(std::chrono::milliseconds timeout) {
   }
   const log::InSinks in_sinks;
   FlushLocked();
+#if defined(__SWITCH__)
+  if (file) {
+    static_cast<log::BackgroundFileSink&>(*file).Drain(std::chrono::milliseconds(300));
+  }
+#endif
   return true;
 }
 
@@ -779,7 +901,11 @@ Result<void> Logger::State::OpenFile(const std::filesystem::path& log_root,
     SetCrashFile({});
     if (const auto path = log::ResolveLogFile(config); !path.empty()) {
       try {
+#if defined(__SWITCH__)
+        auto opened = std::make_shared<log::BackgroundFileSink>(path);
+#else
         auto opened = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.native(), false);
+#endif
         opened->set_formatter(log::MakeFormatter(pattern));
         file = std::move(opened);
         SetCrashFile(path);

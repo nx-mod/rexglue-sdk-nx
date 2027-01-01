@@ -65,6 +65,7 @@ extern "C" unsigned nv50_ir_get_banjo_flags2(); // port 794 (nv50_ir_peephole.cp
 
 #include "util/hash_table.h"
 #include <algorithm>
+#include <vector>
 
 // fincs-edit: this function was copied from mesa/shaderapi.c
 extern "C" void
@@ -5148,9 +5149,44 @@ glsl_to_tgsi_visitor::get_last_temp_write(int *last_writes)
  *
  * which allows for dead code elimination on TEMP[1]'s writes.
  */
+namespace {
+/* The channels of an array that hold something, so a pass does not walk every temporary of a big shader at each
+ * instruction (rexglue: Halo 3's largest pixel shader spent a sixth of its compile there). An entry may have been
+ * emptied since: those go at the next walk. */
+struct ActiveChannels {
+   std::vector<int> list;
+   std::vector<bool> listed;
+   explicit ActiveChannels(int n) : listed(n) { }
+   void add(int k) {
+      if (!listed[k]) {
+         listed[k] = true;
+         list.push_back(k);
+      }
+   }
+   /* f(k) for each channel still in use; what it empties leaves the list. */
+   template <typename T, typename F> void each(T **array, F f) {
+      size_t kept = 0;
+      for (size_t i = 0; i < list.size(); i++) {
+         const int k = list[i];
+         if (array[k])
+            f(k);
+         if (array[k])
+            list[kept++] = k;
+         else
+            listed[k] = false;
+      }
+      list.resize(kept);
+   }
+   template <typename T> void clear(T **array) {
+      each(array, [array](int k) { array[k] = NULL; });
+   }
+};
+}
+
 void
 glsl_to_tgsi_visitor::copy_propagate(void)
 {
+   ActiveChannels active(this->next_temp * 4);
    glsl_to_tgsi_instruction **acp = rzalloc_array(mem_ctx,
                                                   glsl_to_tgsi_instruction *,
                                                   this->next_temp * 4);
@@ -5225,7 +5261,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
       case TGSI_OPCODE_BGNLOOP:
       case TGSI_OPCODE_ENDLOOP:
          /* End of a basic block, clear the ACP entirely. */
-         memset(acp, 0, sizeof(*acp) * this->next_temp * 4);
+         active.clear(acp);
          break;
 
       case TGSI_OPCODE_IF:
@@ -5238,15 +5274,10 @@ glsl_to_tgsi_visitor::copy_propagate(void)
          /* Clear all channels written inside the block from the ACP, but
           * leaving those that were not touched.
           */
-         for (int r = 0; r < this->next_temp; r++) {
-            for (int c = 0; c < 4; c++) {
-               if (!acp[4 * r + c])
-                  continue;
-
-               if (acp_level[4 * r + c] >= level)
-                  acp[4 * r + c] = NULL;
-            }
-         }
+         active.each(acp, [&](int k) {
+            if (acp_level[k] >= level)
+               acp[k] = NULL;
+         });
          if (inst->op == TGSI_OPCODE_ENDIF)
             --level;
          break;
@@ -5260,21 +5291,16 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                /* Any temporary might be written, so no copy propagation
                 * across this instruction.
                 */
-               memset(acp, 0, sizeof(*acp) * this->next_temp * 4);
+               active.clear(acp);
             } else if (inst->dst[d].file == PROGRAM_OUTPUT &&
                        inst->dst[d].reladdr) {
                /* Any output might be written, so no copy propagation
                 * from outputs across this instruction.
                 */
-               for (int r = 0; r < this->next_temp; r++) {
-                  for (int c = 0; c < 4; c++) {
-                     if (!acp[4 * r + c])
-                        continue;
-
-                     if (acp[4 * r + c]->src[0].file == PROGRAM_OUTPUT)
-                        acp[4 * r + c] = NULL;
-                  }
-               }
+               active.each(acp, [&](int k) {
+                  if (acp[k]->src[0].file == PROGRAM_OUTPUT)
+                     acp[k] = NULL;
+               });
             } else if (inst->dst[d].file == PROGRAM_TEMPORARY ||
                        inst->dst[d].file == PROGRAM_OUTPUT) {
                /* Clear where it's used as dst. */
@@ -5286,20 +5312,15 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                }
 
                /* Clear where it's used as src. */
-               for (int r = 0; r < this->next_temp; r++) {
-                  for (int c = 0; c < 4; c++) {
-                     if (!acp[4 * r + c])
-                        continue;
+               active.each(acp, [&](int k) {
+                  int src_chan = GET_SWZ(acp[k]->src[0].swizzle, k & 3);
 
-                     int src_chan = GET_SWZ(acp[4 * r + c]->src[0].swizzle, c);
-
-                     if (acp[4 * r + c]->src[0].file == inst->dst[d].file &&
-                         acp[4 * r + c]->src[0].index == inst->dst[d].index &&
-                         inst->dst[d].writemask & (1 << src_chan)) {
-                        acp[4 * r + c] = NULL;
-                     }
+                  if (acp[k]->src[0].file == inst->dst[d].file &&
+                      acp[k]->src[0].index == inst->dst[d].index &&
+                      inst->dst[d].writemask & (1 << src_chan)) {
+                     acp[k] = NULL;
                   }
-               }
+               });
             }
          }
          break;
@@ -5323,6 +5344,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
          for (int i = 0; i < 4; i++) {
             if (inst->dst[0].writemask & (1 << i)) {
                acp[4 * inst->dst[0].index + i] = inst;
+               active.add(4 * inst->dst[0].index + i);
                acp_level[4 * inst->dst[0].index + i] = level;
             }
          }
@@ -5368,6 +5390,7 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
    int *write_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
    int level = 0;
    int removed = 0;
+   ActiveChannels active(this->next_temp * 4);
 
    foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
       assert(inst->dst[0].file != PROGRAM_TEMPORARY
@@ -5386,7 +5409,7 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
           * dead code of this type, so it shouldn't make a difference as long as
           * the dead code elimination pass in the GLSL compiler does its job.
           */
-         memset(writes, 0, sizeof(*writes) * this->next_temp * 4);
+         active.clear(writes);
          break;
 
       case TGSI_OPCODE_ENDIF:
@@ -5394,15 +5417,10 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
          /* Promote the recorded level of all channels written inside the
           * preceding if or else block to the level above the if/else block.
           */
-         for (int r = 0; r < this->next_temp; r++) {
-            for (int c = 0; c < 4; c++) {
-               if (!writes[4 * r + c])
-                  continue;
-
-               if (write_level[4 * r + c] == level)
-                  write_level[4 * r + c] = level-1;
-            }
-         }
+         active.each(writes, [&](int k) {
+            if (write_level[k] == level)
+               write_level[k] = level-1;
+         });
          if (inst->op == TGSI_OPCODE_ENDIF)
             --level;
          break;
@@ -5420,7 +5438,7 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
                /* Any temporary might be read, so no dead code elimination
                 * across this instruction.
                 */
-               memset(writes, 0, sizeof(*writes) * this->next_temp * 4);
+               active.clear(writes);
             } else if (inst->src[i].file == PROGRAM_TEMPORARY) {
                /* Clear where it's used as src. */
                int src_chans = 1 << GET_SWZ(inst->src[i].swizzle, 0);
@@ -5441,7 +5459,7 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
                /* Any temporary might be read, so no dead code elimination
                 * across this instruction.
                 */
-               memset(writes, 0, sizeof(*writes) * this->next_temp * 4);
+               active.clear(writes);
             } else if (inst->tex_offsets[i].file == PROGRAM_TEMPORARY) {
                /* Clear where it's used as src. */
                int src_chans = 1 << GET_SWZ(inst->tex_offsets[i].swizzle, 0);
@@ -5497,6 +5515,7 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
                         writes[4 * inst->dst[i].index + c]->dead_mask |= (1 << c);
                   }
                   writes[4 * inst->dst[i].index + c] = inst;
+                  active.add(4 * inst->dst[i].index + c);
                   write_level[4 * inst->dst[i].index + c] = level;
                }
             }

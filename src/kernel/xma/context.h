@@ -224,6 +224,10 @@ class XMAContext {
 
   void Enable();
   bool WaitIdle(bool poll);
+  /** Decodes here what was asked for and the worker has not started. Returns true if there was. */
+  bool FinishPending() {
+    return IsEnabled() && Work();
+  }
   void Clear();
   void Disable();
   void Release();
@@ -239,12 +243,6 @@ class XMAContext {
     is_allocated_.store(is_allocated, std::memory_order_release);
   }
   void SetEnabled(bool is_enabled) { is_enabled_.store(is_enabled, std::memory_order_release); }
-
-  void SignalWorkDone() {
-    if (work_completion_event_) {
-      work_completion_event_->Set();
-    }
-  }
 
  private:
   static void SwapInputBuffer(XMA_CONTEXT_DATA* data);
@@ -297,7 +295,6 @@ class XMAContext {
   static void ConvertFrame(const u8** samples, bool is_two_channel, u8* output_buffer);
 
   kernel::GuestAddressSpace* memory_ = nullptr;
-  std::unique_ptr<rex::platform::Event> work_completion_event_;
 
   u32 id_ = 0;
   u32 guest_ptr_ = 0;

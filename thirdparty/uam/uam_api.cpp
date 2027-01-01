@@ -9,6 +9,9 @@
 #include <cstdlib>
 #include <cstring>
 
+extern "C" __attribute__((weak)) void uam_heap_enter();
+extern "C" __attribute__((weak)) void uam_heap_leave();
+
 namespace uam {
 namespace {
 
@@ -30,15 +33,24 @@ pipeline_stage to_pipeline_stage(Stage s) {
 
 bool g_resident = false;
 
+// The compile's memory: this thread's own, where the program has one (the Switch: src/base/switch/heap_compilador.h). What
+// the caller gets is allocated outside.
+struct OwnMemory {
+    OwnMemory() { if (uam_heap_enter) uam_heap_enter(); }
+    ~OwnMemory() { if (uam_heap_leave) uam_heap_leave(); }
+};
+
 }  // namespace
 
 void init(bool resident_frontend) {
+    OwnMemory memoria;
     glsl_frontend_init();
     g_resident = resident_frontend;
     DekoCompiler::SetFrontendResident(resident_frontend);
 }
 
 void shutdown() {
+    OwnMemory memoria;
     if (g_resident) glsl_frontend_exit();
     g_resident = false;
     DekoCompiler::SetFrontendResident(false);
@@ -70,7 +82,7 @@ static void apply_min_gprs(const char* glsl, std::vector<uint8_t>& dksh) {
     std::memcpy(dksh.data() + at, &gprs, sizeof gprs);
 }
 
-Result compile(Stage stage, const char* glsl) {
+static Result compile_inside(Stage stage, const char* glsl) {
     Result r;
     uam_set_log_callback(append_log, &r.log);
     {
@@ -82,6 +94,19 @@ Result compile(Stage stage, const char* glsl) {
     }
     uam_set_log_callback(nullptr, nullptr);
     return r;
+}
+
+Result compile(Stage stage, const char* glsl) {
+    Result fuera;
+    std::unique_ptr<Result> dentro;
+    {
+        OwnMemory memoria;
+        dentro.reset(new Result(compile_inside(stage, glsl)));
+    }
+    fuera.ok = dentro->ok;
+    fuera.dksh.assign(dentro->dksh.begin(), dentro->dksh.end());
+    fuera.log.assign(dentro->log.data(), dentro->log.size());
+    return fuera;  // dentro is freed here, by this thread
 }
 
 // mk9-nx (2026-10-24; port 56): see uam_api.h. The passes' flags are the uam thread's (one compile at a time).

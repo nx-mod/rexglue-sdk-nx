@@ -41,6 +41,7 @@ struct Slot {
 struct MixSlot {
   u32 generation = 0;
   StreamGuard guard;
+  GapCover cover;
 };
 
 }  // namespace
@@ -227,10 +228,12 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
         slot = MixSlot{};
         slot.generation = generations[i];
       }
-      if (!have[i]) {
+      if (have[i]) {
+        slot.guard.Apply(taken[i].samples, limit);
+        slot.cover.Played(taken[i].samples);
+      } else if (!slot.cover.Missing(taken[i].samples)) {
         continue;
       }
-      slot.guard.Apply(taken[i].samples, limit);
       for (u32 k = 0; k < rex::apu::kAudioFrameSamples; ++k) {
         s.planar[k] += taken[i].samples[k];
       }
@@ -292,7 +295,17 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
   s.thread = std::thread([this, make_fill, wanted_channels] {
     State& s = *state_;
     auto next = Clock::now() + kPeriod;
+    auto report = Clock::now();
+    u64 reported = 0;
     for (;;) {
+      if (const auto now = Clock::now(); now - report >= std::chrono::seconds(10)) {
+        const u64 holes = s.underruns.load();
+        if (holes != reported) {
+          REXAPU_INFO("{} periods of 5.3 ms without sound in 10 s, the title was late", holes - reported);
+        }
+        reported = holes;
+        report = now;
+      }
       const bool pulled = s.driver && s.device_open;
       {
         std::unique_lock lock(s.wake_mutex);

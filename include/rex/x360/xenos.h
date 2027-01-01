@@ -73,11 +73,14 @@ inline bool DestinoComoRgba8(uint32_t formato) {
 }
 
 // Copy (resolve) destination formats (ColorFormat) stored as an RGBA8 host texture: 8_8_8_8 (6, 14, 50), and for now
-// 2_10_10_10 (7, 54), Halo 3's frontbuffer, and 16_16_16_16 and its float (26, 32), with the same loss.
+// 2_10_10_10 (7, 54), Halo 3's frontbuffer, and 16_16_16_16 and its float (26, 32), with the same loss. 8_8 (10) and
+// 16_16 (25) in the red and green.
 inline bool CopiaComoRgba8(uint32_t formato) {
   return formato == 6 || formato == 14 || formato == 50 || formato == 7 || formato == 54 || formato == 26 ||
-         formato == 32 || formato == 31;
+         formato == 32 || formato == 31 || formato == 25 || formato == 10;
 }
+// Their texel size in guest memory, as a power of two of bytes.
+inline uint32_t BytesTexelCopiaLog2(uint32_t formato) { return formato == 10 ? 1 : (formato == 26 || formato == 32) ? 3 : 2; }
 
 // Formats whose values leave 0..1, held as RGBA16F on the host instead of RGBA8: the 64-bit render targets
 // 16_16_16_16 and its float (5, 7), and resolves to 16_16_16_16 and its float (26, 32). Halo 3
@@ -87,8 +90,9 @@ inline bool CopiaComoRgba8(uint32_t formato) {
 inline bool DestinoFlotante(uint32_t formato) { return formato == 5 || formato == 7; }
 // The 64-bit resolves (16_16_16_16 and its float), and 16_16_FLOAT (31), in the red and green of the same host format.
 // Halo 3 resolves an 800x800 target as 8_8_8_8 and as 16_16_FLOAT into the same memory every frame: ObtenerResuelta
-// keeps both images, and the last one written is the one sampled.
-inline bool CopiaFlotante(uint32_t formato) { return formato == 26 || formato == 32 || formato == 31; }
+// keeps both images, and the last one written is the one sampled. 16_16 (25) too: Halo 3's distortion buffer (heat,
+// explosions, shields), offsets around 0 that it reads as signed.
+inline bool CopiaFlotante(uint32_t formato) { return formato == 26 || formato == 32 || formato == 31 || formato == 25; }
 
 // One guest vertex binding into the upload buffer, as host words with the fetch constant's byte order.
 // Done by the ring thread or by the copy thread (nfsmw_nativo_subidas_hilo).

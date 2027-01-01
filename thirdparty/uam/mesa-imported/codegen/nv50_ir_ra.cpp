@@ -666,9 +666,10 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
 
    // remaining live-outs are live until end
    if (bb->getExit()) {
-      for (unsigned int j = 0; j < bb->liveSet.getSize(); ++j)
-         if (bb->liveSet.test(j))
-            addLiveRange(func->getLValue(j), bb, bb->getExit()->serial + 1);
+      // word by word: a big shader has thousands of values, a few dozen live
+      for (unsigned int w = 0; w < (bb->liveSet.getSize() + 31) / 32; ++w)
+         for (uint32_t bits = bb->liveSet.word(w); bits; bits &= bits - 1)
+            addLiveRange(func->getLValue(w * 32 + ffs(bits) - 1), bb, bb->getExit()->serial + 1);
    }
 
    for (Instruction *i = bb->getExit(); i && i->op != OP_PHI; i = i->prev) {

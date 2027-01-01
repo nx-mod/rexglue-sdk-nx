@@ -185,6 +185,24 @@ struct CRRegister {
     eq = !un && (left == right);
   }
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+  // cr6 after a vector compare, every lane tested at once: moving the sign bits to a scalar mask costs several more
+  // instructions here.
+  void SetFromMask64(uint64_t each) noexcept {
+    lt = each == ~uint64_t(0);
+    gt = 0;
+    eq = each == 0;
+    so = 0;
+  }
+  void SetFromMask(simde__m128 mask, int) noexcept {
+    const int32x4_t sign = vshrq_n_s32(vreinterpretq_s32_f32(simde__m128_to_neon_f32(mask)), 31);
+    SetFromMask64(vget_lane_u64(vreinterpret_u64_s16(vmovn_s32(sign)), 0));
+  }
+  void SetFromMask(simde__m128i mask, int) noexcept {
+    const int8x16_t sign = vshrq_n_s8(simde__m128i_to_neon_i8(mask), 7);
+    SetFromMask64(vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_s8(sign), 4)), 0));
+  }
+#else
   /**
    * Sets lt when the lane sign mask of a float vector equals imm and eq when no sign bit is set.
    * Clears gt and so.
@@ -214,6 +232,7 @@ struct CRRegister {
     eq = m == 0;
     so = 0;
   }
+#endif
 };
 
 union alignas(0x10) VRegister {
@@ -319,6 +338,16 @@ struct FPSCRRegister {
     SetCSR(csr);
   }
 
+#if REX_SINGLE_FP_MODE
+  // The guest's vector unit flushes denormals and its scalar unit does not, so the recompiled code switches the host's
+  // mode whenever one follows the other. On a Cortex-A57 each switch drains the pipeline. In this build denormals are
+  // kept everywhere: scalar results and copies through the FPU stay exact, and a vector result below 1.2e-38 stays that
+  // small instead of becoming zero. All or nothing: a function built the other way would leave its mode behind.
+  void EnableFlushModeUnconditional() noexcept {}
+  void DisableFlushModeUnconditional() noexcept {}
+  void EnableFlushMode() noexcept {}
+  void DisableFlushMode() noexcept {}
+#else
   /** Turns on flush to zero mode and writes csr to the host without checking its current state. */
   void EnableFlushModeUnconditional() noexcept {
     csr |= kFlushMask;
@@ -346,6 +375,8 @@ struct FPSCRRegister {
       SetCSR(csr);
     }
   }
+
+#endif
 
   /**
    * Sets flush to zero mode, writing csr to the host only when the mode changes.

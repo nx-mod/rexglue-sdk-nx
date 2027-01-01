@@ -36,7 +36,7 @@ function(rexglue_switch_add_startup)
     add_library(rexglue_switch_startup OBJECT
         "${_ui}/runtime_switch.cpp" "${_ui}/switch_dk_libc.cpp" "${_ui}/switch_crash_hooks.c"
         "${_ui}/switch_perf.cpp" "${_ui}/switch_saltynx.cpp" "${_ui}/switch_sysclk.cpp"
-        "${_ui}/switch_apm.cpp")
+        "${_ui}/switch_apm.cpp" "${_REXGLUE_SWITCH_SDK_ROOT}/src/base/switch/malloc_por_hilo.cpp")
     target_include_directories(rexglue_switch_startup PRIVATE "${_REXGLUE_SWITCH_SDK_ROOT}/include")
     # switch_perf.cpp registers every thread (the profiler needs their handles)
     # by wrapping libnx's threadCreate/threadClose, which pthread goes through.
@@ -48,7 +48,9 @@ function(rexglue_switch_add_startup)
         "LINKER:--wrap=nvFenceWait,--wrap=nvGpuChannelKickoff,--wrap=nvMapCreate"
         "LINKER:--wrap=nvAddressSpaceAllocFixed,--wrap=nvioctlNvhostAsGpu_MapBufferEx"
         "LINKER:--wrap=armDCacheClean,--wrap=nwindowQueueBuffer,--wrap=bqDequeueBuffer"
-        "LINKER:--wrap=svcSleepThread")
+        "LINKER:--wrap=svcSleepThread"
+        # A cache of small blocks per thread in front of newlib's malloc and its single lock.
+        "LINKER:--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc")
 endfunction()
 
 function(rexglue_switch_configure_target target_name)

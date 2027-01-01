@@ -46,6 +46,12 @@ class PerfSettings final : public SettingOwner {
               "End the program with exit code 0 after this many frames. Leave it at 0 for no "
               "limit. Works in Debug and RelWithDebInfo builds",
               Range{0, 100000000}, kInitOnly, kNoSave, kDebugOnly);
+  REX_SETTING(bool, registro_ralentizaciones, false,
+              "Switch: when the frame rate falls, note what the game, the drawing thread and the GPU were doing in "
+              "logs/rex/ralentissements.log");
+  REX_SETTING(bool, relojes_consola, true,
+              "Switch: read and set the console's clocks. false = never talk to the system's clock module (no "
+              "handheld performance mode, no CPU speed, no clocks in the logs)");
   REX_SETTING(bool, gpu_timing, false,
               "Measure the GPU busy time of each frame with timestamp queries. Works in Debug and "
               "RelWithDebInfo builds",

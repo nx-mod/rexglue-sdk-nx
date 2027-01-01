@@ -51,12 +51,77 @@ struct DiscFile {
   uint64_t size = 0;
 };
 
-bool ReadAt(std::FILE* f, uint64_t offset, void* buffer, size_t size) {
-  if (fseeko(f, static_cast<off_t>(offset), SEEK_SET) != 0) {
-    return false;
+// The image: one file, or NAME.00, NAME.01... read as one. A FAT32 card takes no file of 4 GB or more.
+class ImageFile {
+ public:
+  bool Open(const std::filesystem::path& path) {
+    if (path.extension() != ".00") {
+      return Add(path);
+    }
+    for (int i = 0; i < 100; ++i) {
+      char extension[8];
+      std::snprintf(extension, sizeof(extension), ".%02d", i);
+      std::filesystem::path part = path;
+      part.replace_extension(extension);
+      std::error_code ec;
+      if (!std::filesystem::is_regular_file(part, ec)) {
+        break;
+      }
+      if (!Add(part)) {
+        return false;
+      }
+    }
+    return !parts_.empty();
   }
-  return std::fread(buffer, 1, size, f) == size;
-}
+
+  bool ReadAt(uint64_t offset, void* buffer, size_t size) {
+    auto* to = static_cast<uint8_t*>(buffer);
+    for (auto& part : parts_) {
+      if (!size) {
+        break;
+      }
+      if (offset >= part.start + part.size) {
+        continue;
+      }
+      const uint64_t inside = offset - part.start;
+      const size_t n = static_cast<size_t>(std::min<uint64_t>(size, part.size - inside));
+      if (part.at != inside && fseeko(part.file.get(), static_cast<off_t>(inside), SEEK_SET) != 0) {
+        part.at = UINT64_MAX;
+        return false;
+      }
+      part.at = UINT64_MAX;
+      if (std::fread(to, 1, n, part.file.get()) != n) {
+        return false;
+      }
+      part.at = inside + n;
+      to += n;
+      offset += n;
+      size -= n;
+    }
+    return size == 0;
+  }
+
+ private:
+  struct Part {
+    File file;
+    uint64_t start = 0, size = 0;
+    uint64_t at = 0;  // where the file is, UINT64_MAX if not known
+  };
+
+  bool Add(const std::filesystem::path& path) {
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size(path, ec);
+    File f(std::fopen(path.string().c_str(), "rb"));
+    if (ec || !f) {
+      return false;
+    }
+    const uint64_t start = parts_.empty() ? 0 : parts_.back().start + parts_.back().size;
+    parts_.push_back({std::move(f), start, size, 0});
+    return true;
+  }
+
+  std::vector<Part> parts_;
+};
 
 uint16_t Load16(const uint8_t* p) { return uint16_t(p[0] | (p[1] << 8)); }
 uint32_t Load32(const uint8_t* p) {
@@ -72,7 +137,7 @@ bool EqualsNoCase(std::string_view a, std::string_view b) {
 
 class Lister {
  public:
-  Lister(std::FILE* f, uint64_t game_offset, const DiscExtractOptions& options)
+  Lister(ImageFile& f, uint64_t game_offset, const DiscExtractOptions& options)
       : f_(f), game_offset_(game_offset), options_(options) {}
 
   bool Directory(uint32_t sector, uint32_t size, const std::string& prefix, int depth, std::string* error) {
@@ -81,7 +146,7 @@ class Lister {
       return false;
     }
     std::vector<uint8_t> buffer(size);
-    if (!ReadAt(f_, game_offset_ + uint64_t(sector) * kSectorSize, buffer.data(), size)) {
+    if (!f_.ReadAt(game_offset_ + uint64_t(sector) * kSectorSize, buffer.data(), size)) {
       *error = "could not read a directory of the image (is it complete?)";
       return false;
     }
@@ -135,7 +200,7 @@ class Lister {
   std::vector<DiscFile> files;
 
  private:
-  std::FILE* f_;
+  ImageFile& f_;
   uint64_t game_offset_;
   const DiscExtractOptions& options_;
   size_t entries_ = 0;
@@ -154,8 +219,8 @@ bool ExtractDiscImage(const std::filesystem::path& image, const std::filesystem:
   if (!error) {
     error = &scratch;
   }
-  File f(std::fopen(image.string().c_str(), "rb"));
-  if (!f) {
+  ImageFile f;
+  if (!f.Open(image)) {
     *error = "could not open " + image.string();
     return false;
   }
@@ -164,7 +229,7 @@ bool ExtractDiscImage(const std::filesystem::path& image, const std::filesystem:
   uint64_t game_offset = UINT64_MAX;
   uint8_t header[28];
   for (uint64_t offset : kLikelyGameOffsets) {
-    if (ReadAt(f.get(), offset + 32 * kSectorSize, header, sizeof(header)) &&
+    if (f.ReadAt(offset + 32 * kSectorSize, header, sizeof(header)) &&
         std::memcmp(header, "MICROSOFT*XBOX*MEDIA", 20) == 0) {
       game_offset = offset;
       break;
@@ -181,7 +246,7 @@ bool ExtractDiscImage(const std::filesystem::path& image, const std::filesystem:
     return false;
   }
 
-  Lister lister(f.get(), game_offset, options);
+  Lister lister(f, game_offset, options);
   if (!lister.Directory(root_sector, root_size, "", 0, error)) {
     return false;
   }
@@ -233,15 +298,11 @@ bool ExtractDiscImage(const std::filesystem::path& image, const std::filesystem:
         *error = "could not write " + part.string() + " (is the SD card full?)";
         return false;
       }
-      if (fseeko(f.get(), static_cast<off_t>(file.offset), SEEK_SET) != 0) {
-        *error = "could not seek to " + file.path + " in the image";
-        return false;
-      }
       uint64_t left = file.size;
       while (left) {
         const size_t n = static_cast<size_t>(std::min<uint64_t>(left, buffer.size()));
-        if (std::fread(buffer.data(), 1, n, f.get()) != n) {
-          *error = "could not read " + file.path + " from the image (is it complete?)";
+        if (!f.ReadAt(file.offset + (file.size - left), buffer.data(), n)) {
+          *error = "could not read " + file.path + " from the image (is it complete, with all its parts?)";
           return false;
         }
         if (std::fwrite(buffer.data(), 1, n, out.get()) != n) {

@@ -394,13 +394,26 @@ bool RenderDk::CrearVacias() {
 uint32_t RenderDk::SamplerDe(const uint32_t* f, bool puntual) {
   const uint32_t campo_filtros = (f[3] >> 19) & 0xFFF;  // mag in 0-1, min in 2-3, mip in 4-5
   const uint32_t campo_mips = (f[4] >> 2) & 0xFF;       // minimum in 0-3, maximum in 4-7
-  const uint32_t clave = ((f[0] >> 10) & 0x1FF) | (campo_filtros << 9) | (campo_mips << 21) | ((f[5] & 0x3) << 29) |
+  const bool aniso_del_juego = rex::x360::GetDekoSettings().anisotropico_del_juego.Get();  // it can change while playing
+  // lod_bias, signed, 1/32 of a level, to the nearest quarter: Halo 3 moves it a step at a time while its textures stream
+  // in, and each value took a sampler of its own until none were left (every later one was sampler 0: another texture's
+  // wrap and filter).
+  const int32_t sesgo = int32_t(((f[4] >> 12) & 0x3FF) << 22) >> 22;
+  const uint32_t campo_sesgo = uint32_t((sesgo + 4) >> 3) & 0xFF;
+  const uint64_t clave = uint64_t(campo_sesgo) << 33 | uint64_t(aniso_del_juego) << 32 | ((f[0] >> 10) & 0x1FF) | (campo_filtros << 9) |
+                         (campo_mips << 21) | ((f[5] & 0x3) << 29) |
                          (puntual ? 0x80000000u : 0u);
   if (const auto it = samplers_.find(clave); it != samplers_.end()) {
     return it->second;
   }
   if (siguiente_sampler_ >= nucleo_.config().descriptores_sampler) {
     Avisar(37, "tabla de samplers llena");
+    // The closest there is: the same without the bias, or without the anisotropy bit either.
+    for (const uint64_t otra : {clave & 0x1FFFFFFFFull, clave & 0xFFFFFFFFull}) {
+      if (const auto it = samplers_.find(otra); it != samplers_.end()) {
+        return it->second;
+      }
+    }
     return 0;
   }
   // The Vulkan backend's address modes: the halfway clamps as edge clamps, the mirrored ones as mirror-to-edge.
@@ -419,6 +432,7 @@ uint32_t RenderDk::SamplerDe(const uint32_t* f, bool puntual) {
   s.lodClampMin = float(campo_mips & 0xF);
   // With real mips, the fetch constant's maximum level limits too; a basemap filter stays on the base level.
   s.lodClampMax = mip == 2 ? s.lodClampMin + 0.25f : std::max(s.lodClampMin, float((f[4] >> 6) & 0xF));
+  s.lodBias = std::clamp(float(int32_t(campo_sesgo << 24) >> 24) * 0.25f, -15.0f, 15.0f);
   if ((f[5] & 0x3) == 1) {  // opaque white; otherwise transparent black
     for (auto& c : s.borderColor) {
       c.value_f = 1.0f;
@@ -426,7 +440,6 @@ uint32_t RenderDk::SamplerDe(const uint32_t* f, bool puntual) {
   }
   // The fetch constant's own anisotropy (AnisoFilter: 1 to 5 = 1:1 to 16:1), as on the Xbox 360; the setting raises it.
   static const uint32_t aniso_minimo = uint32_t(std::max(0, int32_t(rex::x360::GetDekoSettings().anisotropico.Get())));
-  static const bool aniso_del_juego = rex::x360::GetDekoSettings().anisotropico_del_juego.Get();
   const uint32_t campo_aniso = (f[3] >> 25) & 0x7;
   const uint32_t aniso =
       std::max(aniso_minimo, aniso_del_juego && campo_aniso >= 2 && campo_aniso <= 5 ? 1u << (campo_aniso - 1) : 0u);
@@ -527,6 +540,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   valido_hasta = fotograma_;
   const uint32_t primera = ((f[1] >> 12) << 12) & 0x1FFFFFFF;
   rango_preparado_ = {primera, primera + 1};
+  flotante_preparada_ = false;
+  octavos_preparados_ = 8;
   if ((f[0] & 0x3) != uint32_t(xenos::FetchConstantType::kTexture)) {
     return VaciaDe(tipo_shader);
   }
@@ -561,8 +576,9 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   if (!cubo && !volumen && !apilada) {
     if (const ImagenDk* resuelta = TexturaResuelta(base & 0x1FFFFFFF, (f[2] & 0x1FFF) + 1, ((f[2] >> 13) & 0x1FFF) + 1)) {
       // Resolved textures report their size like any other (without it the shadow PCF taps collapse).
-      ancho_out = resuelta->ancho;
-      alto_out = resuelta->alto;
+      ancho_out = resuelta->ancho_juego;  // the game's: its offsets are in its texels
+      alto_out = resuelta->alto_juego;
+      octavos_preparados_ = resuelta->octavos;
       const uint32_t exponente = (f[3] >> 13) & 0x3F;  // exp_adjust, signed: not applied yet
       const uint64_t firma = uint64_t(base >> 12) | uint64_t(f[1] & 0x3F) << 20 | uint64_t(signos) << 26 |
                              uint64_t(exponente) << 34 | uint64_t(swizzle) << 40;
@@ -576,6 +592,11 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
         // A depth copy (k_24_8): depth in R, which the fetch swizzle distributes; read unfiltered.
         puntual = true;
         return VistaDe(*resuelta, swizzle, kSwizzleRRRR);
+      }
+      flotante_preparada_ = resuelta->formato == DkImageFormat_RGBA16_Float;
+      const uint32_t formato_leido = f[1] & 0x3F;
+      if (!resuelta->intercambio_rb && (formato_leido == 10 || formato_leido == 25 || formato_leido == 31)) {
+        return VistaDe(*resuelta, swizzle, kSwizzleRGGG, gamma);  // two channels
       }
       // The emulation's copy swaps channels in memory (copy_dest_swap) and the fetch swizzle undoes it; here the copy
       // is image to image, so the swap goes into the host channels.
@@ -786,6 +807,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   if (textura.con_contenido && fotograma_ < textura.siguiente) {
     return listo();
   }
+  // Not drawn for a while (a texture in use is checked every 23 frames at most): what comes back may be something else.
+  const bool reaparece = textura.con_contenido && textura.fotograma != UINT64_MAX && fotograma_ - textura.fotograma > 40;
   textura.fotograma = fotograma_;
   textura.serie_export = export_serie_;
   // 2D and cubemaps: the guest bytes are fingerprinted before untiling; unchanged, nothing to do.
@@ -808,13 +831,24 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
       paginas_textura_[pagina >> 6] |= uint64_t(1) << (pagina & 63);
     }
     if (dir_base + extension <= kMemoriaFisica) {
-      // At the maximum interval, from 32 to 39 depending on the texture, so they do not coincide.
+      // At the maximum interval, from 16 to 23 depending on the texture, so they do not coincide. It was 32: a texture
+      // the game replaced in place stayed on screen for more than a second at 20-30 frames/s.
       // A video's planes (Bink: k_8 without mips, one texture each for Y, Cr, Cb and alpha) every frame: after a still
       // image each found the next change up to 39 frames apart from the others, and Halo 3's splash faded in green and blue.
       const bool plano_de_video = formato == 2 && !extension_mips && !cubo && ancho >= 128 && alto >= 64;
+      // The interface's pictures have no mips. The game writes a new letter into its sheet of characters (512x512, 4_4_4_4)
+      // the moment a text needs it: a few hundred bytes of 512 KB, which the sampled recheck does not see (it said so on
+      // the console), so the text of a window that opened stayed wrong for seconds. That sheet is checked every frame, the
+      // others always whole, and closely again when a window brings them back.
+      const bool sin_mips = !extension_mips && !cubo && extension <= 1024 * 1024;
+      const bool letras = sin_mips && formato == 15 && ancho >= 128 && alto >= 128;
+      if (sin_mips && reaparece) {
+        textura.intervalo = 1;
+        textura.muestra_valida = false;
+      }
       auto sin_cambios = [&] {
-        textura.intervalo = plano_de_video ? 1 : std::min<uint32_t>(textura.intervalo * 2, 32);
-        textura.siguiente = fotograma_ + textura.intervalo + (textura.intervalo == 32 ? (clave >> 7) & 7 : 0);
+        textura.intervalo = plano_de_video || letras ? 1 : std::min<uint32_t>(textura.intervalo * 2, kIntervaloMax);
+        textura.siguiente = fotograma_ + textura.intervalo + (textura.intervalo == kIntervaloMax ? (clave >> 7) & 7 : 0);
         return listo();
       };
       if (muestreo_huellas_ < 0) {
@@ -833,7 +867,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
       // sample would read more than half of their bytes.
       const uint64_t bytes_completa = extension + extension_mips;
       const uint64_t bytes_de_muestra = BytesMuestra(extension) + BytesMuestra(extension_mips);
-      const bool con_muestra = muestreo_huellas_ > 0 && textura.con_contenido && textura.intervalo >= 4 &&
+      const bool con_muestra = muestreo_huellas_ > 0 && !sin_mips && textura.con_contenido && textura.intervalo >= 4 &&
                                bytes_de_muestra * 2 <= bytes_completa &&
                                (bases_sin_muestra_.empty() || !bases_sin_muestra_.count(uint32_t(base)));
       const bool muestra_util = con_muestra && textura.intervalo >= 8 && textura.muestra_valida;
@@ -947,7 +981,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
     // 3D textures have no raw fingerprint: the untiled data decides.
     const uint64_t huella = XXH3_64bits(temporal_.data(), temporal_.size());
     if (textura.con_contenido && huella == textura.huella_cruda) {
-      textura.intervalo = std::min<uint32_t>(textura.intervalo * 2, 32);
+      textura.intervalo = std::min<uint32_t>(textura.intervalo * 2, kIntervaloMax);
       textura.siguiente = fotograma_ + textura.intervalo;
       return listo();
     }

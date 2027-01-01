@@ -536,6 +536,12 @@ void RtlEnterCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
     return;
   }
 
+#if REX_PLATFORM_SWITCH
+  // The game chose its count for six hardware threads. On three cores the owner may be waiting for this very one, and
+  // past a few microseconds sleeping costs less than spinning. The count is only a hint: the wait below follows.
+  spin_count = std::min(spin_count, u32{512});
+#endif
+
   // After a failed exchange the console reads lock_count, exchanges again at -1, and stops spinning
   // once it is above 0, which means threads wait.
   bool spinning = spin_count != 0;
@@ -555,6 +561,9 @@ void RtlEnterCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
         spinning = false;
         break;
       }
+#if REX_PLATFORM_SWITCH
+      __asm__ __volatile__("yield");
+#endif
     }
   }
 

@@ -136,6 +136,9 @@ class SwitchAudioDriver final : public IAudioDriver {
 
   void Append(u32 index) {
     s16* out = samples_[index];
+    // The periods short of a whole buffer are asked for at once, all together, and each time from now on: the title would
+    // have to be that far ahead. They are paid back a little at a time (Run).
+    owed_ = queued_ < kPeriodsPerBuffer ? kPeriodsPerBuffer - queued_ : 0;
     for (u32 period = 0; period < kPeriodsPerBuffer; ++period) {
       if (queued_ == 0) {
         PullPeriod();
@@ -166,7 +169,7 @@ class SwitchAudioDriver final : public IAudioDriver {
         if (queued_ < kQueuePeriods) {
           PullPeriod();
         }
-        deadline += interval;
+        deadline += owed_ ? interval - interval / 8 : interval;
         if (now >= deadline) {
           deadline = now + interval;  // More than a period late: no burst to catch up.
         }
@@ -201,6 +204,7 @@ class SwitchAudioDriver final : public IAudioDriver {
   std::array<std::array<f32, kPeriodSamples>, kQueuePeriods> queue_{};
   u32 read_ = 0;
   u32 queued_ = 0;
+  u32 owed_ = 0; /**< Periods the last buffer had to ask for at once. */
 };
 
 std::unique_ptr<IDriver> CreateDriver() {

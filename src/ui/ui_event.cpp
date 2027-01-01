@@ -119,9 +119,17 @@ void UISystem::State::OnInputEvent(InputEvent& event) {
   if (imgui) {
     imgui->HandleEvent(event);
   }
+#if REX_PLATFORM_SWITCH
+  // The keys of the shortcuts are none a menu uses (switch_ui_driver.cpp), and ImGui keeps the keyboard for as long as a
+  // window has had the navigation: with the frame counter on screen, no shortcut worked after the first menu.
+  if (event.type == Type::kKeyDown) {
+    event.handled = binds.Process(event) || event.handled;
+  }
+#else
   if (event.type == Type::kKeyDown && !event.handled) {
     event.handled = binds.Process(event);
   }
+#endif
   if (!input) {
     return;
   }

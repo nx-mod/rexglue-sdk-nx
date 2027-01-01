@@ -343,8 +343,11 @@ endif ()
 if (REXGLUE_PLATFORM_SWITCH)
   add_compile_options(-Wall -Wno-psabi)
 else ()
+  # A compiler newer than the ones this was written with can have warnings of its own.
+  option(REXGLUE_WARNINGS_AS_ERRORS "Stop at compiler warnings" ON)
   add_compile_options(
-    -Wall -Wextra -Wshadow -Wshadow-field -Wshadow-field-in-constructor-modified -Werror
+    -Wall -Wextra -Wshadow -Wshadow-field -Wshadow-field-in-constructor-modified
+    $<$<BOOL:${REXGLUE_WARNINGS_AS_ERRORS}>:-Werror>
   )
 endif ()
 

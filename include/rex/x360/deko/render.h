@@ -67,6 +67,12 @@ struct ImagenDk {
   DkImageType tipo = DkImageType_2D;
   DkImageFormat formato = DkImageFormat_None;
   uint32_t ancho = 0, alto = 0;
+  // Render targets and resolved textures with gpu.deko.escena_octavos under 8 (Escalar): ancho and alto are then this many
+  // eighths of what the game asked for, and every row or rectangle kept here is in the image's own pixels. Eighths,
+  // because everything the Xenos copies or owns goes in 8s: EDRAM tiles (80x16, 40x16) and resolve rectangles.
+  uint32_t octavos = 8;
+  bool una_muestra = false;  // a 4x surface with one sample a pixel (gpu.deko.muestras_4x off): half the octavos
+  uint32_t ancho_juego = 0, alto_juego = 0;  // resolved textures: the game's size
   uint32_t capas = 1;  // 6 for a cubemap, the slices of a 3D texture
   uint32_t niveles = 1;
   bool profundidad = false;
@@ -75,6 +81,7 @@ struct ImagenDk {
   bool intercambio_rb = false;
   uint64_t serie = 0;  // unique per creation: the key of its descriptors
   uint64_t version = 0;  // resolved textures: goes up every time a resolve writes it (the cubemaps' faces)
+  uint64_t escritura = 0;  // resolved textures: when, among all the resolves (RenderDk::escrituras_)
   // Render targets only, and they stay with the target when its image is swapped (IntercambiarImagenes):
   //  - contenido_invalido: a resolve without copying gave this target's image to the resolved texture at
   //    resuelta_base; if the game draws on it or resolves it again without clearing, it is brought back first.
@@ -114,6 +121,9 @@ struct ImagenDk {
   uint32_t ms_filas = 0;
   uint8_t s_motivo = 0;  // diagnostic: what last wrote this image in sample space (RenderDk::ms_motivo_)
 };
+
+// A guest length on an image of `octavos` eighths, rounded up (exact for multiples of 8).
+inline uint32_t Escalar(uint32_t guest, uint32_t octavos) { return (guest * octavos + 7) / 8; }
 
 struct ProgramaExport;  // export_cpu.h
 
@@ -166,12 +176,8 @@ class RenderDk final : public DestinosNativos {
   bool Copiar(const RegistrosCopia& registros) override;
   bool Presentar(rex::gpu::Presenter* presentador, const TexturaSwap& swap, uint32_t ancho, uint32_t alto) override;
   void RampaGamma(const std::array<std::array<uint16_t, 3>, 256>& rampa) override;
-  void EmpezarOclusion(uint32_t base) override { (void)base; }
-  bool TerminarOclusion(uint32_t base, uint64_t& muestras) override {
-    (void)base;
-    muestras = 0;
-    return false;  // not measured yet: the system answers the game with its "visible" value
-  }
+  void EmpezarOclusion(uint32_t base) override;
+  bool TerminarOclusion(uint32_t base, uint64_t& muestras) override;
   void EstadisticasOclusion(uint64_t valores[5]) const override;
   bool Dibujar(const PeticionDibujo& peticion) override;  // nfsmw_dk_dibujos.cpp
   EstadisticasDibujos EstadisticasDeDibujos() const override;
@@ -251,12 +257,15 @@ class RenderDk final : public DestinosNativos {
   // `muestras` (depth only): samples per pixel along each axis of a 4x MSAA source in sample space; x0/y0 stay in
   // pixels and each pixel takes its sample 0.
   bool Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32_t ancho, uint32_t alto, ImagenDk& destino,
-                uint32_t dx, uint32_t dy, int32_t modo = kCopiaValor, float escala = 1.0f, uint32_t muestras = 1);
+                uint32_t dx, uint32_t dy, int32_t modo = kCopiaValor, float escala = 1.0f, uint32_t muestras = 1,
+                float relacion = 0.0f);  // relacion: the source's texels to one of the destination's; 0: one
   bool rop_sin_barrera_ = true;
   bool copia3d_pendiente_ = false;
   uint64_t copias_3d_ = 0, barreras_fragmentos_ = 0, contenidos_llevados_ = 0;
   DkShader fs_copia_color_{}, fs_copia_profundidad_{}, fs_estencil_{}, fs_estencil_exportado_{};
+  std::array<DkShader, 8> fs_estencil_escalado_{};  // by octavos
   bool fs_copia_color_valido_ = false, fs_copia_profundidad_valido_ = false, fs_estencil_valido_ = false;
+  std::array<bool, 8> fs_estencil_escalado_valido_{};  // the same on an image of that many octavos
   bool fs_estencil_exportado_valido_ = false;  // the whole byte in one pass (gl_FragStencilRefARB)
   // Halo 3 draws its stencil (an 8x8 dither pattern, objects' fade levels test against it) as the red byte of 8_8_8_8
   // colour at the depth buffer's EDRAM base. With separate images, that red byte is carried into the depth image's
@@ -267,8 +276,13 @@ class RenderDk final : public DestinosNativos {
 
   // ---- Render targets and resolved textures (nfsmw_dk_destinos.cpp)
   // para_copia: the image holding the base's content, whichever family (see propietario_).
-  ImagenDk* DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch, bool para_copia = false);
-  ImagenDk* ImagenColor(uint32_t base, uint32_t formato, uint32_t pitch);
+  ImagenDk* DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch, bool para_copia = false,
+                         bool interfaz = false);
+  ImagenDk* ImagenColor(uint32_t base, uint32_t formato, uint32_t pitch, bool interfaz = false);
+  bool EsPaseInterfaz(const uint64_t claves[5], uint32_t pitch) const;  // drawn at the game's size whatever the scene's
+  bool interfaz_apagada_ = false;
+  uint64_t interfaz_fotograma_ = 0;
+  uint32_t interfaz_cambios_ = 0;
   bool EsDestinoFlotante(uint32_t formato) const;
   ImagenDk* DestinoProfundidad(uint32_t base, uint32_t formato, uint32_t pitch);
   // The resolved texture at that address, if one exists and has content.
@@ -281,9 +295,9 @@ class RenderDk final : public DestinosNativos {
     bool escrita = false;
   };
   Resuelta* ObtenerResuelta(uint32_t base, uint32_t ancho, uint32_t alto, uint32_t formato, bool intercambio_rb,
-                            bool profundidad);
+                            bool profundidad, uint32_t octavos = 8);
   Resuelta* BandaDe(uint32_t& base, uint32_t ancho, uint32_t alto_destino, uint32_t pitch, bool profundidad,
-                    uint32_t& filas);
+                    uint32_t& filas, uint32_t octavos = 8);
   bool CrearImagen(ImagenDk& imagen, DkImageType tipo, DkImageFormat formato, uint32_t ancho, uint32_t alto,
                    uint32_t capas, uint32_t niveles, uint32_t flags, const char* que,
                    DkMsMode muestras = DkMsMode_1x);
@@ -431,6 +445,7 @@ class RenderDk final : public DestinosNativos {
                            uint32_t variante_ps = 0, uint64_t firmadas = 0);
   struct InfoShader {
     uint64_t huella = 0;      // HuellaSpirv
+    uint64_t firmadas_anotadas = 0;  // the signed texture slots of its last draw that had some (the log)
     uint32_t mascara = ~0u;    // MascaraEspecializacion
     uint32_t interpoladores = 0;  // pixel shader: the locations it reads
     bool interpoladores_listos = false;
@@ -446,6 +461,17 @@ class RenderDk final : public DestinosNativos {
     const DkShader* con_atributos = nullptr;  // the loaded shader that does
     bool exporta = false;  // a vertex shader that writes memory (memory export)
     bool exporta_cruda = false;  // it stores its exports unpacked (xeno_memexport_crudo)
+    // It writes memory and its translation does not (the shader is too large for uam with that code): only the CPU
+    // can run its exports. Halo 3's particle spawns and updates are of these.
+    bool exporta_oculta = false;
+    // The last shaders loaded for it, before looking in cargados_: a draw nearly always wants one of these.
+    struct Ultimo {
+      uint32_t especializacion = 0, variante = 0;
+      uint64_t firmadas = 0;
+      const DkShader* shader = nullptr;
+    };
+    Ultimo ultimos[4];
+    uint32_t siguiente_ultimo = 0;
   };
   InfoShader& InfoDe(const EntradaShader& entrada);
 
@@ -454,7 +480,9 @@ class RenderDk final : public DestinosNativos {
   // When the GPU has done that work the records are written to guest memory, those inside the streams found in the
   // draw's constants only (the shader's checks aside, nothing else of guest memory can be hit).
   static constexpr uint32_t kDwordsExportRanura = 1u << 20;  // 4 MB a slot
-  static constexpr uint32_t kFlujosExport = 8;
+  // Different ranges, not constants: Halo 3's largest particle update names 11 streams, and the constants of the
+  // systems drawn before it still hold theirs. With 8 the last ones were taken for writes outside.
+  static constexpr uint32_t kFlujosExport = 64;
   struct RegionExport {
     uint32_t dword = 0, capacidad = 0;  // in records of 2 dwords
     bool cruda = false;                 // unpacked elements of 4 records (rex/x360/deko/export_crudo.h)
@@ -526,6 +554,7 @@ class RenderDk final : public DestinosNativos {
   void TexturasBajoExportaciones();  // exportados_ has new ranges: the textures over them are looked up again
   void AvisarTexturasExportadas();  // the same for textures, before a draw that is not an export
   std::unordered_map<uint64_t, std::shared_ptr<const ProgramaExport>> programas_export_;  // by microcode; null: refused
+  std::unordered_map<const EntradaShader*, std::pair<uint64_t, uint64_t>> claves_export_;  // a shader's microcode: the hash of its ends, and of all of it
   std::vector<std::pair<uint32_t, uint32_t>> exportadas_vertices_, exportadas_texturas_;  // [from, to) since the last time
   std::array<uint64_t, 128> paginas_textura_{};  // 64 KB pages of guest memory under a texture ever checked
   uint64_t export_cpu_dibujos_ = 0, export_cpu_puntos_ = 0, export_cpu_ns_ = 0, export_cpu_no_ = 0, export_cpu_olvidos_ = 0;
@@ -603,6 +632,8 @@ class RenderDk final : public DestinosNativos {
   uint64_t fotograma_ = 1;
   // g_volcar_dibujos_captura: the capture whose next frame is being listed, and its last draws.
   int32_t volcando_captura_ = 0;
+  uint32_t vidrios_anotados_ = 0;     // draws of vehicle glass written to the log (Dibujar)
+  uint64_t vidrio_siguiente_ = 0;
   std::deque<std::string> volcado_dibujos_;
   uint64_t serie_imagenes_ = 0;
 
@@ -614,12 +645,27 @@ class RenderDk final : public DestinosNativos {
   std::unordered_map<uint64_t, uint64_t> propietario_;
   void LlevarContenido(ImagenDk& origen, ImagenDk& destino, uint32_t formato_destino);
   std::unordered_map<uint64_t, ImagenDk> profundidades_;
+  // gpu.deko.escena_octavos = 0: the scene's scale follows the GPU's time (AjustarEscala, once a frame). The targets of
+  // the scales not in use wait here, by scale and then as in destinos_ and profundidades_, so that everything that looks
+  // for a target finds only those of the scale in use.
+  void AjustarEscala();
+  void CambiarEscala(uint32_t octavos);
+  std::array<std::unordered_map<uint64_t, ImagenDk>, 9> destinos_aparte_, profundidades_aparte_;
+  struct EscalaAuto {
+    uint64_t gpu_ns = 0, trabajos = 0, inicio_ns = 0;  // where the window being measured began
+    uint32_t fotogramas = 0;                           // in it so far
+    uint32_t lentas = 0, holgadas = 0;                 // windows in a row over the budget, or with room for a larger scale
+    uint32_t paciencia = 6;                            // how many of the latter before trying it
+    uint64_t subida_ns = 0;                            // when it last went up
+    uint32_t cambios = 0, por_escala[9] = {};          // since the last report: changes, frames at each scale
+  } auto_;
   std::unordered_map<uint32_t, Resuelta> resueltas_;
   uint64_t bandas_resueltas_ = 0;  // resolves of a predicated-tiling band into a texture's lower rows
   // Resolved textures displaced from resueltas_ by another size at the same address, by ClaveOtra (base and size):
   // Halo 3 resolves the 1152x640 scene and a 288x160 downscale to the same address every frame, and both are
   // sampled. Swapped back into resueltas_ when that size is resolved again, so neither is recreated every frame.
   std::unordered_map<uint64_t, Resuelta> resueltas_otras_;
+  uint64_t escrituras_ = 0;
   static uint64_t ClaveOtra(uint32_t base, uint32_t ancho, uint32_t alto, bool profundidad, bool flotante) {
     return uint64_t(base) | uint64_t(ancho & 0x3FFF) << 32 | uint64_t(alto & 0x3FFF) << 46 | uint64_t(profundidad) << 60 |
            uint64_t(flotante) << 61;
@@ -683,6 +729,7 @@ class RenderDk final : public DestinosNativos {
   // Texture checks (the Vulkan path's C3): the sampled recheck of stable textures (nfsmw_nativo_huellas_muestreo,
   // its guard: the first kMuestrasAComprobar stable rechecks compute both hashes) and the per-frame budget
   // (nfsmw_nativo_huellas_kb_fotograma). Counters are totals.
+  static constexpr uint32_t kIntervaloMax = 16;  // frames between the checks of a stable texture, at most
   static constexpr uint64_t kMuestrasAComprobar = 3000;
   static constexpr uint32_t kAplazamientoMax = 8;
   // Guest addresses whose sample missed a change the whole hash saw: always rechecked whole (at most this many,
@@ -701,7 +748,7 @@ class RenderDk final : public DestinosNativos {
   std::vector<uint32_t> descriptores_libres_;
   std::vector<std::vector<uint32_t>> descriptores_por_liberar_;  // per work slot
   uint32_t siguiente_descriptor_ = 8;
-  std::unordered_map<uint32_t, uint32_t> samplers_;  // key -> descriptor
+  std::unordered_map<uint64_t, uint32_t> samplers_;  // key -> descriptor
   uint32_t siguiente_sampler_ = 1;
   std::array<ImagenDk, 3> vacias_;
   std::vector<uint8_t> temporal_;  // untiled texture levels before they go to the upload ring
@@ -713,6 +760,8 @@ class RenderDk final : public DestinosNativos {
     uint64_t generacion = 0;
     uint32_t ranura = 0, sampler = 0, ancho = 0, alto = 0;
     uint32_t inicio = 0, fin = 0;  // the guest bytes the answer depends on
+    bool flotante = false;         // flotante_preparada_
+    uint32_t octavos = 8;          // octavos_preparados_
   };
   std::array<CacheFetch, 512> cache_fetch_{};
   // Goes up when what some addresses sample changes: a resolved texture appears, changes size or swaps its image, or an
@@ -737,6 +786,8 @@ class RenderDk final : public DestinosNativos {
     return true;
   }
   std::pair<uint32_t, uint32_t> rango_preparado_{};  // PrepararTextura's last answer: the guest bytes it depends on
+  bool flotante_preparada_ = false;  // and whether it is a resolved texture kept as float
+  uint32_t octavos_preparados_ = 8;  // and its scale
   uint64_t texturas_preparadas_ = 0, informe_texturas_preparadas_ = 0, informe_generacion_texturas_ = 0;
 
   // Shaders
@@ -807,7 +858,10 @@ class RenderDk final : public DestinosNativos {
     std::array<DkResHandle, 32> texturas{};
     uint32_t n_texturas = 0;
     DkGpuAddr ubo[3] = {};
+    uint64_t booleanos_trabajo = UINT64_MAX;  // the work whose upload space holds the block bound as UBO 3
   } g_;
+  std::array<uint32_t, 40> booleanos_ligados_{};  // what that block holds: 256 booleans, then 32 loop constants
+  uint64_t booleanos_reusados_ = 0, dibujos_vistos_ = 0;
   // The deferred sky: its whole state as the draw left it in g_, and what g_ does not hold.
   struct CieloDk {
     Grabado estado;
@@ -865,6 +919,40 @@ class RenderDk final : public DestinosNativos {
   uint8_t* perfil_cpu_ = nullptr;
   DkGpuAddr perfil_gpu_ = 0;
   bool perfilando_ = false, perfil_pendiente_ = false;
+  // ---- The game's occlusion queries (contar_oclusion). The GPU's sample counter is reported right before and right
+  // after each draw of an open query, so that nothing else (a clear, a restore, the scene) counts. The numbers are read
+  // when the fence of their work has passed; until then a query answers with its previous measure. What Halo 3 asks
+  // about, and that a late answer is not seen: halo-3-recomp (https://github.com/george0815/halo-3-recomp, MIT).
+  static constexpr uint32_t kMarcasOclusion = 512;  // per work slot, 16 bytes each, two per draw
+  struct TrabajoOclusion {
+    uint64_t trabajo = 0;
+    uint32_t marcas = 0;
+    struct Par {
+      uint32_t serie, marca, octavos;  // the query's serial, its draw's first mark, the pass's scale
+    };
+    std::vector<Par> pares;
+  };
+  struct ConsultaOclusion {
+    uint32_t base = 0;
+    uint32_t serie = 0;
+    uint32_t pares = 0;       // recorded and not read yet
+    uint64_t muestras = 0;
+    bool cerrada = false, incierta = false;  // incierta: a draw of it was refused (its shader still compiles)
+  };
+  bool MarcarOclusion();                  // before a draw of the open query: false, it is not counted
+  void CerrarMarcaOclusion();             // after it
+  void LeerOclusion(uint32_t ranura);     // that slot's work is done
+  void LeerOclusionTerminada();           // every work that is
+  void ResolverOclusion();
+  DkMemBlock oclusion_bloque_ = nullptr;
+  const uint8_t* oclusion_cpu_ = nullptr;
+  DkGpuAddr oclusion_gpu_ = 0;
+  std::array<TrabajoOclusion, 3> oclusion_trabajos_;
+  std::deque<ConsultaOclusion> consultas_;  // oldest first; the open one is the last
+  bool consulta_abierta_ = false;
+  uint32_t consulta_serie_ = 0;
+  std::unordered_map<uint32_t, uint64_t> oclusion_medidas_;  // by query structure
+  uint64_t oclusion_estadisticas_[5] = {};
   uint64_t perfil_fotograma_ = 0, perfil_trabajo_ = 0, perfil_ns_ = 0;
   void PerfilAlCambiarDeFotograma();
   void InformeDelPerfil();
@@ -873,6 +961,7 @@ class RenderDk final : public DestinosNativos {
     const EntradaShader* ps = nullptr;
     uint64_t trabajo = UINT64_MAX, generacion = 0, valido_hasta = 0;
     bool toca_coches = false;
+    bool interfaz = false;  // EsPaseInterfaz: smaller textures read with the linear filter
     uint32_t dir_coches = 0;
     std::array<uint32_t, 192> fetch{};  // the 32 texture fetch constants
     std::array<DkResHandle, 32> texturas{};
@@ -927,7 +1016,8 @@ class RenderDk final : public DestinosNativos {
   uint32_t compartidas_previas_[kPalabrasCompartidas] = {};
   DkGpuAddr compartidas_gpu_ = 0;
   uint64_t compartidas_trabajo_ = UINT64_MAX;
-  float pase_escala_ = 1.0f;
+  float pase_escala_ = 1.0f;     // host pixels of the bound pass per guest pixel
+  uint32_t pase_octavos_ = 8;    // its images' scale (ImagenDk::octavos)
   void AnotarPlano(const PeticionDibujo& p, const uint32_t* r, const EntradaShader& ps, uint32_t tipo, uint32_t elementos,
                    uint32_t vmin, const uint64_t claves[5], const float viewport[6], const float ndc[4]);
   uint32_t planos_frontal_ = 0;
@@ -966,6 +1056,13 @@ class RenderDk final : public DestinosNativos {
   double peor_swap_ms_ = 0;
   uint64_t ultimo_swap_ns_ = 0;
   uint64_t ns_grabando_ = 0;
+  // The totals as of the last frame the slowdown log noted (ApuntarFotograma).
+  struct TotalesDiario {
+    uint64_t gpu_ns = 0, espera_ns = 0, grabar_ns = 0, dibujos = 0, copias = 0, texturas = 0, bytes = 0, acto = 0,
+             fondo = 0;
+  };
+  TotalesDiario diario_antes_;
+  void ApuntarFotograma(double ms);
   std::unordered_map<uint32_t, uint64_t> causas_;
   std::unordered_map<uint32_t, bool> avisados_;
   uint64_t informe_ns_ = 0;
