@@ -26,6 +26,8 @@
 
 #if defined(__SWITCH__)
 #include <switch.h>
+
+#include <rex/platform/switch_console.h>
 #endif
 
 namespace rex::filesystem::first_launch {
@@ -54,7 +56,6 @@ class Screen {
  public:
   Screen() {
 #if defined(__SWITCH__)
-    consoleInit(nullptr);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad_);
     // The copy takes many minutes with nobody touching the console, which would go to sleep in the middle.
@@ -64,7 +65,6 @@ class Screen {
   ~Screen() {
 #if defined(__SWITCH__)
     appletSetAutoSleepDisabled(false);
-    consoleExit(nullptr);
 #endif
   }
   void Print(const char* text) {
@@ -90,6 +90,7 @@ class Screen {
 
  private:
 #if defined(__SWITCH__)
+  platform::SwitchConsole console_;
   PadState pad_{};
 #endif
 };

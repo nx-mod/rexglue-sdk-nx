@@ -27,6 +27,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/memory/host.h>
 #include <rex/platform/process.h>
+#include <rex/platform/switch_console.h>
 #include <rex/ui/switch_saltynx.h>
 #include <rex/ui/ui_driver.h>
 
@@ -228,7 +229,7 @@ class SwitchUIDriver final : public IUIDriver {
  private:
   /** From the album the title would die on a black screen for lack of memory. Says what to do instead. */
   static void ExplainAlbum() {
-    consoleInit(nullptr);
+    const platform::SwitchConsole console;
     ::PadState pad;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
@@ -246,7 +247,6 @@ class SwitchUIDriver final : public IUIDriver {
       }
       svcSleepThread(16'666'667);
     }
-    consoleExit(nullptr);
   }
 
   void SendShortcuts(IUIEventListener& listener) {
