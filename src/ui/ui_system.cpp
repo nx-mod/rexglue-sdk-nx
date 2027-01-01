@@ -364,8 +364,10 @@ void UISystem::State::OpenWindow() {
     REXUI_WARN("{}", added.error().message);
   }
 #if REX_PLATFORM_SWITCH
-  // There is no keyboard to open it with, so the FPS overlay shows from the start. L+R+Up hides it.
-  overlays->Show("debug", true);
+  // There is no keyboard to open it with, so a setting shows it from the start. L+R+Up shows or hides it.
+  if (owner.GetSettings().fps_overlay.Get()) {
+    overlays->Show("debug", true);
+  }
 #endif
   WatchWindowSettings();
   if (input) {
