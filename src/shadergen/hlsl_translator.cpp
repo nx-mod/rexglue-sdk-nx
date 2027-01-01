@@ -13,13 +13,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <format>
 #include <memory>
 
-#include <rex/platform.h>
 #include <rex/string/numeric.h>
 #include <rex/string/text.h>
 
@@ -633,13 +631,7 @@ std::string HLSLShaderTranslator::FormatLiteralComponent(const InstructionOperan
   folded = true;
   std::string text = FormatFloat(value);
   // The text has to read back as the same float whether the compiler rounds it once or twice.
-  double parsed = 0.0;
-#if REX_PLATFORM_MAC
-  // Apple's from_chars reads floating point from macOS 26 on only.
-  rex::string::detail::portable_float_from_chars(text.data(), text.data() + text.size(), parsed);
-#else
-  std::from_chars(text.data(), text.data() + text.size(), parsed);
-#endif
+  const f64 parsed = string::from_string<f64>(text);
   if (static_cast<f32>(parsed) != value || std::signbit(parsed) != std::signbit(value)) {
     return std::format("asfloat(0x{:X}u)", std::bit_cast<u32>(value));
   }
