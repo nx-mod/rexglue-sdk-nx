@@ -88,6 +88,7 @@ void ContarLeidos(uint64_t bytes) { g_total_leidos.fetch_add(bytes, std::memory_
 uint64_t Leidos() { return g_total_leidos.load(std::memory_order_relaxed); }
 
 bool Encendido() { return GetPerfSettings().registro_ralentizaciones.Get(); }
+bool PerfilCpu() { return GetPerfSettings().perfil_cpu.Get(); }
 
 bool Toca() {
   if (Encendido() && g_pausas.load(std::memory_order_relaxed) <= 0) {

@@ -49,6 +49,10 @@ class PerfSettings final : public SettingOwner {
   REX_SETTING(bool, registro_ralentizaciones, false,
               "Switch: when the frame rate falls, note what the game, the drawing thread and the GPU were doing in "
               "logs/rex/ralentissements.log");
+  REX_SETTING(bool, perfil_cpu, false,
+              "Switch: look every millisecond at what a busy thread is running, and write the functions that take "
+              "the time to logs/rex/rex_perfil.log. Costs some speed while it is on",
+              kInitOnly);
   REX_SETTING(bool, relojes_consola, true,
               "Switch: read and set the console's clocks. false = never talk to the system's clock module (no "
               "handheld performance mode, no CPU speed, no clocks in the logs)");

@@ -95,9 +95,6 @@ std::atomic<uint32_t> g_resolucion{(1280u << 16) | 720u};
 constexpr u64 kPassiveIntervalNs = 100000000ULL;  // 100 ms, without pausing threads
 constexpr u64 kDiarioIntervalNs = 2000000ULL;     // 2 ms, with the slowdown log (see Diario)
 // Next to the rexglue logs, in <NRO folder>/logs/rex/.
-std::string StackFlagPath() {
-  return std::string(RexSwitchLogDir()) + "perfil_pilas.flag";
-}
 constexpr u64 kReportSeconds = 10;
 /*
  * Let the game start first. This only delays stack sampling and the first report, which read the
@@ -135,7 +132,7 @@ struct Sample {
 /*
  * Long frame windows. The renderer calls RexSwitchPerfTiron with the interval of every frame over
  * 45 ms; the report separates the samples taken inside those intervals and says what each thread was
- * doing right then (section "durante los tirones"). Only works with perfil_pilas.flag.
+ * doing right then (section "durante los tirones"). Only works with perf.perfil_cpu.
  */
 constexpr size_t kMaxTirones = 256;
 struct VentanaTiron {
@@ -803,7 +800,7 @@ bool Muestrear(size_t idx, Handle h, Sample& out) {
  * The slowdown log's console side (rex/diario.h finds the falls; here, who was busy meanwhile). It turns on and off
  * while playing. Every 2 ms one of the threads that use the CPU is sampled, in turn: with six of them, 80 samples a
  * second each, which is plenty over a fall and costs one or two per cent of a core. The samples of the last minute stay
- * in g_samples as a ring, so what happened before the fall is there too. With perfil_pilas.flag the 1 ms sampler owns
+ * in g_samples as a ring, so what happened before the fall is there too. With perf.perfil_cpu the 1 ms sampler owns
  * g_samples and this one reads from it.
  */
 class Diario {
@@ -1073,11 +1070,7 @@ void ProfilerMain(void*) {
 
   // Invasive sampling is only enabled explicitly, for diagnostics.
   // The normal mode keeps FPS, CPU and counters, without stopping the game.
-  bool sample_stacks = false;
-  if (FILE* flag = std::fopen(StackFlagPath().c_str(), "r")) {
-    sample_stacks = true;
-    std::fclose(flag);
-  }
+  const bool sample_stacks = rex::diario::PerfilCpu();
 
   u64 counters_last[kCounterCount]{};
   for (unsigned i = 0; i < kCounterCount; ++i) {

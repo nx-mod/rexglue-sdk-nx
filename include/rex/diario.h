@@ -47,6 +47,7 @@ REX_API uint64_t AhoraNs();
 
 // ---- Who notes
 REX_API bool Encendido();             // the setting
+REX_API bool PerfilCpu();             // perf.perfil_cpu: the 1 ms sampler of switch_perf.cpp
 REX_API bool Toca();                  // ask before Apuntar, on every frame: false while off or paused
 REX_API void Apuntar(Fotograma f);    // the drawing thread only. fin_ns, sd_*, corte and the two waits are filled in here
 REX_API void EsperaJuego(uint64_t ns);
