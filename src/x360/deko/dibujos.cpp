@@ -1942,6 +1942,19 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
     const DkShader* puntero = shader.get();
     if (puntero) {
       // For the GPU profile: uam's DkshHeader (code_sz at 12, programs_off at 16) and the program header's num_gprs
+  for (const InfoShader::Ultimo& u : info.stand_ins) {
+    if (u.shader && u.arrivals == shader_arrivals_ && u.especializacion == espec && u.variante == variante && u.firmadas == firma) {
+      return u.shader;
+    }
+  }
+  // The version that draws for one not compiled yet, remembered until the next compiled shader arrives: finding it took every
+  // draw several searches of the cache, 3 to 6 us, and for good where the code memory had no room for the lighter version.
+  const auto stand_in = [&](const DkShader* shader) {
+    if (shader) {
+      info.stand_ins[info.next_stand_in++ % std::size(info.stand_ins)] = {espec, variante, firma, shader, shader_arrivals_};
+    }
+    return shader;
+  };
       // (at 8) and per_warp_scratch_sz (at 20).
       DatosShaderDk datos{info.huella, entrada.numero, espec, variante, entrada.vertices};
       uint32_t cabecera[6] = {};
@@ -2015,12 +2028,12 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
       if (ready(espec, 0) || ready(espec & ~kLighter, 0)) {
         improve();
       }
-      return ShaderDe(entrada, especializacion, salidas);
+      return stand_in(ShaderDe(entrada, especializacion, salidas));
     }
     for (const uint32_t sin : {deko::kSpecPlainTargets, deko::kSpecLean, kLighter}) {
       if ((espec & sin) == sin && ready(espec & ~sin, firma)) {
         improve();
-        return ShaderDe(entrada, especializacion & ~sin, salidas, variante_ps, firmadas, signos);
+        return stand_in(ShaderDe(entrada, especializacion & ~sin, salidas, variante_ps, firmadas, signos));
       }
     }
   }
@@ -2045,7 +2058,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
         }, true);
       }
     }
-    return ShaderDe(entrada, especializacion, kTodasLasSalidas);
+    return stand_in(ShaderDe(entrada, especializacion, kTodasLasSalidas));
   }
   if (!entrada.vertices && (variante_ps & kVariantBooleans) && en_fondo) {
     // With the booleans in the code: the version that reads them draws meanwhile, with all the rest it has.
@@ -2068,7 +2081,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
         }, true);
       }
     }
-    return ShaderDe(entrada, especializacion, salidas, variante_ps & kWithoutBooleans, firmadas, signos);
+    return stand_in(ShaderDe(entrada, especializacion, salidas, variante_ps & kWithoutBooleans, firmadas, signos));
   }
   if (signos && en_fondo) {
     // With the sign words in the code: the same image with less of it. Meanwhile the version that reads them draws, if
@@ -2095,10 +2108,10 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
     for (const uint32_t v : {variante_ps, variante_ps & ~kVariantSizes, 0u}) {
       const deko::CacheDksh::Clave leida{huella ^ (firmadas * 0x9E3779B97F4A7C15ull), espec, v};
       if (cargados_.contains({&entrada, espec, v, firmadas}) || cache_.Buscar(leida) || cache_.EnPaquete(leida)) {
-        return ShaderDe(entrada, especializacion, salidas, v, firmadas);
+        return stand_in(ShaderDe(entrada, especializacion, salidas, v, firmadas));
       }
     }
-    return ShaderDe(entrada, especializacion & ~deko::kSpecSinSignos, salidas);
+    return stand_in(ShaderDe(entrada, especializacion & ~deko::kSpecSinSignos, salidas));
   }
   if (!entrada.vertices && variante_ps && en_fondo) {
     // A pixel shader variant draws as the library's shader while it compiles on the worker: the same image (early
@@ -2127,10 +2140,10 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
     if (const uint32_t v = variante_ps & ~kVariantSizes; v != variante_ps && v) {
       const deko::CacheDksh::Clave otra{clave_cache.huella, espec, v};
       if (cargados_.contains({&entrada, espec, v, firma}) || cache_.Buscar(otra) || cache_.EnPaquete(otra)) {
-        return ShaderDe(entrada, especializacion, salidas, v, firmadas);
+        return stand_in(ShaderDe(entrada, especializacion, salidas, v, firmadas));
       }
     }
-    return ShaderDe(entrada, especializacion, salidas, 0, firmadas);
+    return stand_in(ShaderDe(entrada, especializacion, salidas, 0, firmadas));
   }
   if (espec & (deko::kSpecSinSignos | deko::kSpecAtributos) && en_fondo) {
     // The version without the sign code, or with hardware attributes, draws as the general one while it compiles on the
@@ -2155,7 +2168,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
                               }
                             }, true);
       }
-      return ShaderDe(entrada, especializacion & ~kMejoras, salidas, variante_ps);
+      return stand_in(ShaderDe(entrada, especializacion & ~kMejoras, salidas, variante_ps));
     }
   }
   static const bool solo_en_fondo = rex::x360::GetDekoSettings().compilar_solo_en_fondo.Get();
@@ -2240,6 +2253,7 @@ void RenderDk::RecogerCompilaciones() {
 // ---- The draw
 
 bool RenderDk::Dibujar(const PeticionDibujo& p) {
+  ++shader_arrivals_;
   const uint32_t* r = p.registros;
   if (!r || !p.vs || (p.vs->spirv.empty() && p.vs->glsl.empty())) {
     return false;
@@ -2255,6 +2269,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     if (!medir) return;
     const uint64_t ahora = deko::AhoraNs(), espera = nucleo_.NsEsperandoValla();
     ns_etapas_[etapa] += ((ahora - marca_etapa) - (espera - espera_etapa)) * kMedirCada;
+    ++shader_arrivals_;
     marca_etapa = ahora;
     espera_etapa = espera;
   };

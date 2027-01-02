@@ -495,10 +495,14 @@ class RenderDk final : public DestinosNativos {
       uint64_t firmadas = 0;
       const DkShader* shader = nullptr;
     };
+      uint64_t arrivals = 0;  // of a stand-in: shader_arrivals_ when it was chosen
     Ultimo ultimos[8];
     uint32_t siguiente_ultimo = 0;
   };
+    Ultimo stand_ins[8];  // drawing for versions still to be compiled (ShaderDe)
+    uint32_t next_stand_in = 0;
   InfoShader& InfoDe(const EntradaShader& entrada);
+  uint64_t shader_arrivals_ = 1;  // compiled shaders added to the cache
 
   // ---- Memory export (Halo 3's particles, light visibility tests, water). A draw whose vertex shader exports gets a
   // region of its work slot's record buffer (binding 15, the shader's xeno_memexport): (guest byte address, dword) pairs.
