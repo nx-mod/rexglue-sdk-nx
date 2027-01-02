@@ -1,5 +1,6 @@
 set(REXXAM_SOURCES
     xam_state.cpp
+    switch_keyboard.cpp
     xam_title_lifecycle.cpp
     xam_bodies.cpp
     language.cpp

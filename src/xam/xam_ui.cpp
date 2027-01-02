@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -36,6 +37,7 @@
 #include <rex/platform/sync.h>
 #include <rex/ui/ui_system.h>
 #include "xam/stub_log.h"
+#include "xam/switch_keyboard.h"
 #include <rex/kernel/thread_state.h>
 #include <rex/utility.h>
 #include <rex/kernel/object/notification_broadcaster.h>
@@ -335,6 +337,31 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, MappedWString default_tex
         desc_str.clear();
       }
     }
+
+#if REX_PLATFORM_SWITCH
+    // The prompt has no keys to type with on a console. The length counts the terminator.
+    auto run = [=]() {
+      ScopedTitleInputBlock input_block;
+      CurrentXAM().IncrementShownPrompts();
+      const auto typed =
+          ShowSwitchKeyboard(title_str, desc_str, def_text_str, std::max<u32>(buffer_length, 2) - 1);
+      CurrentXAM().DecrementShownPrompts();
+      ui::PromptResult prompt;
+      prompt.canceled = !typed;
+      prompt.button = 0;
+      prompt.text = typed.value_or("");
+      u32 extended_error = 0, length = 0;
+      const kernel::X_RESULT closed = close(prompt, extended_error, length);
+      return kernel::CompletionOptions{.result = closed, .extended_error = extended_error, .length = length};
+    };
+    auto pre = [] { CurrentTitle().notifier.BroadcastNotification(0x9, true); };
+    auto post = [] {
+      CurrentTitle().threads.SleepCurrentThread(std::chrono::milliseconds(100));
+      CurrentTitle().notifier.BroadcastNotification(0x9, false);
+    };
+    CurrentTitle().overlapped_dispatcher.CompleteDeferred(overlapped.GetGuestAddress(), run, pre, post);
+    return kernel::X_ERROR_IO_PENDING;
+#endif
 
     ui::PromptConfig config{.title = title_str,
                             .body = desc_str,
