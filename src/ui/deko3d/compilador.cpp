@@ -12,6 +12,8 @@
 #include <future>
 #include <mutex>
 
+extern "C" void RexSwitchPerfSetThreadName(u32 handle, const char* name);  // switch_perf.cpp
+
 namespace rex::deko3d {
 
 namespace {
@@ -49,6 +51,7 @@ struct Compilador::Datos {
   static void Bucle(void* yo) { static_cast<Datos*>(yo)->Trabajar(); }
 
   void Trabajar() {
+    RexSwitchPerfSetThreadName(threadGetCurHandle(), "Shader compiler");
     const uint64_t t0 = AhoraNs();
     uam::init(true);
     const uam::Result prueba = uam::compile(uam::Stage::Fragment, kAutoprueba);

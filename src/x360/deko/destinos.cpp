@@ -4215,7 +4215,7 @@ void RenderDk::InformePeriodico() {
       "indices, constantes, texturas); grabar un dibujo {:.2f} us en RenderDk (sin esperas a la GPU); texturas: {} vivas ({} MB), {} creadas "
       "y {} subidas ({} MB) en el intervalo; lecturas de vuelta al invitado {}; {} trabajos, {} cambios de ranura por "
       "subida llena en total, comandos max {} KB; imagenes {} MB en {} trozos; shaders: {} de la cache, {} compilados "
-      "en el acto, {} en segundo plano (en total)",
+      "en el acto, {} en segundo plano (en total), {} waiting",
       segundos, fotogramas / segundos, double(dibujos) / fotogramas, rechazados_,
       double(gpu_ns_ - informe_gpu_ns_) / 1e6 / fotogramas, gpu_trabajos_ - informe_gpu_trabajos_,
       double(copias_ - informe_copias_) / fotogramas,
@@ -4226,7 +4226,7 @@ void RenderDk::InformePeriodico() {
       bytes_texturas_ >> 20, texturas_creadas_ - informe_creadas_, texturas_subidas_ - informe_subidas_,
       (bytes_subidos_ - informe_bytes_subidos_) >> 20, lecturas_escritas_ - informe_lecturas_, n.trabajos,
       cambios_ranura_, n.bytes_comandos_max >> 10, n.bytes_imagenes >> 20, n.trozos_imagenes, aciertos_cache_,
-      compilados_en_el_acto_, compilados_en_fondo_);
+      compilados_en_el_acto_, compilados_en_fondo_, compilador_.Pendientes());
   const auto ms = [&](uint32_t c) { return double(gpu_categorias_ns_[c] - informe_categorias_[c]) / 1e6 / fotogramas; };
   X360_INFORME(
       "[deko3d] por fotograma: GPU sombras {:.2f} ms, escena {:.2f}, reflejo {:.2f}, 320 {:.2f}, menores {:.2f}, copias "
