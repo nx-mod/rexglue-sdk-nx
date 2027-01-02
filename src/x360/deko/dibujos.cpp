@@ -716,12 +716,21 @@ bool RenderDk::MatchFirstPass(const PeticionDibujo& p, uint64_t clave_z, bool ca
   // One-sided, replaced where the draw passes and kept elsewhere, with a depth test that only lets nearer or equal by.
   const bool replaces = writes_stencil && !((d >> 7) & 0x1) && ((d >> 11) & 0x1FF) == (2u << 3) && prueba_z;
   const bool normal = replaces && (funcion_z == 6 || funcion_z == 4);
+  // Which draws keep the others from testing depth first: each pixel shader once.
+  const auto note_foreign = [&](const char* why) {
+    static std::unordered_map<uint64_t, bool> noted;
+    const uint64_t ps = p.ps ? InfoDe(*p.ps).huella : 0;
+    if (noted.size() < 24 && noted.emplace(ps, true).second) {
+      REXLOG_CAT_INFO(rex::log::deko, "[deko3d] foreign stencil, {}: PS {:016X}, RB_DEPTHCONTROL {:08X}, value {:08X}", why, ps, d, valor);
+    }
+  };
   if (!normal) {
     if (escribe_z && (funcion_z == 7 || funcion_z == 3 || funcion_z == 1 || funcion_z == 5)) {
       ++de_z.vuelta;  // Halo 3 clears another depth target between its two drawings: only this one starts again
       de_z.foreign = -1;
     } else if (writes_stencil) {
       de_z.foreign = -2;
+      note_foreign("another kind of write");
     }
     return false;
   }
@@ -755,6 +764,9 @@ bool RenderDk::MatchFirstPass(const PeticionDibujo& p, uint64_t clave_z, bool ca
   }
   if (!igual) {
     de_z.foreign = de_z.foreign == -1 || de_z.foreign == int64_t(valor) ? int64_t(valor) : -2;
+    if (de_z.foreign == -2) {
+      note_foreign(primero ? "the mesh had another value" : "no first drawing");
+    }
     if (can_discard) {
       ++(primero ? match_other_value_ : match_no_first_);
     }
