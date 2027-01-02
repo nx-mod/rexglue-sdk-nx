@@ -3699,7 +3699,7 @@ bool RenderDk::ExportarEnCpu(const PeticionDibujo& p, uint32_t primero, uint32_t
     if ((f[0] & 0x3) != uint32_t(xenos::FetchConstantType::kTexture)) {
       continue;
     }
-    const char* motivo = "la dibuja la GPU";  // a resolve's pixels are not in guest memory
+    const char* motivo = "the GPU drew it, its pixels are not in memory: read as zeros";
     if (TexturaResuelta(f[1] & 0x1FFFF000, (f[2] & 0x1FFF) + 1, ((f[2] >> 13) & 0x1FFF) + 1) ||
         !PrepararTexturaCpu(f, memoria, kMemoriaFisica, texturas[s], motivo)) {
       texturas[s] = {};
