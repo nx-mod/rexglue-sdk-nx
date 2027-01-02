@@ -1155,6 +1155,46 @@ uint32_t RenderDk::CalcularEncuadre(const uint32_t* r, uint32_t vte, bool sin_re
 
 // ---- Render targets of a draw. Nothing to close or open: binding others is all a pass change costs.
 
+// The corners, in pixels of the surface, of one rectangle drawn by a shader whose vertices are known, told by its microcode:
+// Direct3D's clear (x, y in pixels first of 7 floats) and Halo 3's screen passes (x, y from -1 to 1 first of 5 floats).
+bool RenderDk::ScreenRectangle(const PeticionDibujo& p, uint64_t microcodigo, float minimo[2], float maximo[2]) const {
+  const uint32_t* r = p.registros;
+  const uint32_t iniciador = r[uint32_t(rex::xenos::Register::VGT_DRAW_INITIATOR)];
+  const uint32_t vte = r[uint32_t(rex::xenos::Register::PA_CL_VTE_CNTL)] & 0x33F;
+  const bool borrado = microcodigo == 0x3764E952B138617Eull && vte == 0x300;
+  const bool pantalla = microcodigo == 0x6238ABDF0236B0EBull && vte == 0x03F;
+  if ((!borrado && !pantalla) || (iniciador & 0x3F) != uint32_t(xenos::PrimitiveType::kRectangleList) || iniciador >> 16 != 3 ||
+      ((iniciador >> 6) & 0x3) != uint32_t(xenos::SourceSelect::kAutoIndex) || r[uint32_t(rex::xenos::Register::VGT_INDX_OFFSET)]) {
+    return false;
+  }
+  const uint32_t ranura = borrado ? 0 : 95, zancada = borrado ? 7 : 5;
+  const uint32_t d0 = r[kRegFetch + ranura * 2], d1 = r[kRegFetch + ranura * 2 + 1];
+  if ((d0 & 0x3) != uint32_t(xenos::FetchConstantType::kVertex) || ((d1 >> 2) & 0xFFFFFF) < 3 * zancada ||
+      uint64_t(d0 & 0x1FFFFFFC) + 3 * zancada * 4 > kMemoriaFisica) {
+    return false;
+  }
+  const uint8_t* datos = memoria_.TranslatePhysical(d0 & 0x1FFFFFFC);
+  minimo[0] = minimo[1] = 1e9f;
+  maximo[0] = maximo[1] = -1e9f;
+  for (uint32_t v = 0; v < 3; ++v) {
+    for (uint32_t c = 0; c < 2; ++c) {
+      uint32_t crudo;
+      std::memcpy(&crudo, datos + (size_t(v) * zancada + c) * 4, 4);
+      float f = Flotante(xenos::GPUSwap(crudo, static_cast<xenos::Endian>(d1 & 0x3)));
+      if (!std::isfinite(f)) {
+        return false;
+      }
+      if (pantalla) {
+        const uint32_t eje = uint32_t(rex::xenos::Register::PA_CL_VPORT_XSCALE) + c * 2;  // scale, then offset
+        f = f * Flotante(r[eje]) + Flotante(r[eje + 1]);
+      }
+      minimo[c] = std::min(minimo[c], f);
+      maximo[c] = std::max(maximo[c], f);
+    }
+  }
+  return true;
+}
+
 void RenderDk::FindCoveredArea(const PeticionDibujo& p, const uint64_t claves[5], uint32_t pitch, uint32_t mascaras,
                            bool descarta) {
   covered_width_ = covered_height_ = 0;
@@ -1172,10 +1212,7 @@ void RenderDk::FindCoveredArea(const PeticionDibujo& p, const uint64_t claves[5]
       r[uint32_t(rex::xenos::Register::PA_SC_WINDOW_OFFSET)]) {
     return;
   }
-  // The two shaders whose vertices are known, by their microcode: Direct3D's clear (x, y in pixels first of 7 floats) and
-  // Halo 3's screen passes (x, y from -1 to 1 first of 5 floats).
   const uint64_t microcodigo = XXH3_64bits(p.vs_microcodigo.data(), p.vs_microcodigo.size_bytes());
-  const bool borrado = microcodigo == 0x3764E952B138617Eull, pantalla = microcodigo == 0x6238ABDF0236B0EBull;
   const uint32_t vte = r[uint32_t(rex::xenos::Register::PA_CL_VTE_CNTL)];
   const uint32_t tipo = iniciador & 0x3F, cuenta = iniciador >> 16;
   // Up to 8 pixels short of the edge, whatever its rounding: that much more is carried. Not where the surface ends.
@@ -1209,32 +1246,9 @@ void RenderDk::FindCoveredArea(const PeticionDibujo& p, const uint64_t claves[5]
   if (tipo != uint32_t(xenos::PrimitiveType::kRectangleList) || cuenta != 3) {
     return;
   }
-  if (!(borrado && (vte & 0x33F) == 0x300) && !(pantalla && (vte & 0x33F) == 0x03F)) {
+  float minimo[2], maximo[2];
+  if (!ScreenRectangle(p, microcodigo, minimo, maximo)) {
     return;
-  }
-  const uint32_t ranura = borrado ? 0 : 95, zancada = borrado ? 7 : 5;
-  const uint32_t d0 = r[kRegFetch + ranura * 2], d1 = r[kRegFetch + ranura * 2 + 1];
-  if ((d0 & 0x3) != uint32_t(xenos::FetchConstantType::kVertex) || ((d1 >> 2) & 0xFFFFFF) < 3 * zancada ||
-      uint64_t(d0 & 0x1FFFFFFC) + 3 * zancada * 4 > kMemoriaFisica) {
-    return;
-  }
-  const uint8_t* datos = memoria_.TranslatePhysical(d0 & 0x1FFFFFFC);
-  float minimo[2] = {1e9f, 1e9f}, maximo[2] = {-1e9f, -1e9f};
-  for (uint32_t v = 0; v < 3; ++v) {
-    for (uint32_t c = 0; c < 2; ++c) {
-      uint32_t crudo;
-      std::memcpy(&crudo, datos + (size_t(v) * zancada + c) * 4, 4);
-      float f = Flotante(xenos::GPUSwap(crudo, static_cast<xenos::Endian>(d1 & 0x3)));
-      if (!std::isfinite(f)) {
-        return;
-      }
-      if (pantalla) {
-        const uint32_t eje = uint32_t(rex::xenos::Register::PA_CL_VPORT_XSCALE) + c * 2;  // scale, then offset
-        f = f * Flotante(r[eje]) + Flotante(r[eje + 1]);
-      }
-      minimo[c] = std::min(minimo[c], f);
-      maximo[c] = std::max(maximo[c], f);
-    }
   }
   if (minimo[0] > 0.0f || minimo[1] > 0.0f || maximo[0] < 64.0f || maximo[1] < 64.0f) {
     return;
@@ -1928,6 +1942,19 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
       return u.shader;
     }
   }
+  for (const InfoShader::Ultimo& u : info.stand_ins) {
+    if (u.shader && u.arrivals == shader_arrivals_ && u.especializacion == espec && u.variante == variante && u.firmadas == firma) {
+      return u.shader;
+    }
+  }
+  // The version that draws for one not compiled yet, remembered until the next compiled shader arrives: finding it took every
+  // draw several searches of the cache, 3 to 6 us, and for good where the code memory had no room for the lighter version.
+  const auto stand_in = [&](const DkShader* shader) {
+    if (shader) {
+      info.stand_ins[info.next_stand_in++ % std::size(info.stand_ins)] = {espec, variante, firma, shader, shader_arrivals_};
+    }
+    return shader;
+  };
   const ClaveCargado clave{&entrada, espec, variante, firma};
   if (const auto it = cargados_.find(clave); it != cargados_.end()) {
     if (it->second) {
@@ -1954,19 +1981,6 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
     const DkShader* puntero = shader.get();
     if (puntero) {
       // For the GPU profile: uam's DkshHeader (code_sz at 12, programs_off at 16) and the program header's num_gprs
-  for (const InfoShader::Ultimo& u : info.stand_ins) {
-    if (u.shader && u.arrivals == shader_arrivals_ && u.especializacion == espec && u.variante == variante && u.firmadas == firma) {
-      return u.shader;
-    }
-  }
-  // The version that draws for one not compiled yet, remembered until the next compiled shader arrives: finding it took every
-  // draw several searches of the cache, 3 to 6 us, and for good where the code memory had no room for the lighter version.
-  const auto stand_in = [&](const DkShader* shader) {
-    if (shader) {
-      info.stand_ins[info.next_stand_in++ % std::size(info.stand_ins)] = {espec, variante, firma, shader, shader_arrivals_};
-    }
-    return shader;
-  };
       // (at 8) and per_warp_scratch_sz (at 20).
       DatosShaderDk datos{info.huella, entrada.numero, espec, variante, entrada.vertices};
       uint32_t cabecera[6] = {};
@@ -2239,6 +2253,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
                 double(deko::AhoraNs() - inicio) / 1e6, r.dksh.size());
   }
   cache_.Anadir(clave_cache, r.dksh);
+  ++shader_arrivals_;
   cache_sucia_ = true;
   return cargar(r.dksh);
 }
@@ -2254,6 +2269,7 @@ void RenderDk::RecogerCompilaciones() {
   }
   for (auto& [clave, dksh] : hechas) {
     cache_.Anadir(clave, std::move(dksh));
+    ++shader_arrivals_;
     ++compilados_en_fondo_;
     cache_sucia_ = true;
   }
@@ -2265,7 +2281,6 @@ void RenderDk::RecogerCompilaciones() {
 // ---- The draw
 
 bool RenderDk::Dibujar(const PeticionDibujo& p) {
-  ++shader_arrivals_;
   const uint32_t* r = p.registros;
   if (!r || !p.vs || (p.vs->spirv.empty() && p.vs->glsl.empty())) {
     return false;
@@ -2281,7 +2296,6 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     if (!medir) return;
     const uint64_t ahora = deko::AhoraNs(), espera = nucleo_.NsEsperandoValla();
     ns_etapas_[etapa] += ((ahora - marca_etapa) - (espera - espera_etapa)) * kMedirCada;
-    ++shader_arrivals_;
     marca_etapa = ahora;
     espera_etapa = espera;
   };
@@ -3166,7 +3180,31 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   // The useful area of the bound targets: nothing is drawn below the scissor. If this draw reaches rows the last
   // clear of a target left as they were, they are cleared first (nfsmw_dk_borrar_area_util).
   if (!solo_exportar) {
-    const uint32_t hasta = (tijera.y + tijera.height) * (ms_activo_ ? 2 : 1);  // rows of the sample-space image
+    uint32_t hasta = (tijera.y + tijera.height) * (ms_activo_ ? 2 : 1);  // rows of the sample-space image
+    const auto grows = [&] {
+      return std::any_of(std::begin(imagenes_pase_), std::end(imagenes_pase_),
+                         [&](const ImagenDk* i) { return i && std::min(hasta, i->alto) > i->alto_usado; });
+    };
+    if (grows() && !p.franja_y && !p.franja_total && !r[uint32_t(rex::xenos::Register::PA_SC_WINDOW_OFFSET)]) {
+      // The scissor is often the whole EDRAM's (880 rows), and rows counted as in use are cleared and carried from one format
+      // to another, and keep a clear of the 640 that are from being a whole one. Nothing is drawn past the viewport's edge,
+      // where the draw is clipped, nor past a rectangle's corners.
+      const float por = ms_activo_ ? 2.0f : 1.0f;
+      if (!sin_recorte && tipo != 1) {
+        hasta = std::min(hasta, uint32_t(std::ceil(std::max({viewport[1], viewport[1] + viewport[3], 0.0f}) * por)));
+      }
+      float minimo[2], maximo[2];
+      if (tipo == 8 && ScreenRectangle(p, XXH3_64bits(p.vs_microcodigo.data(), p.vs_microcodigo.size_bytes()), minimo, maximo)) {
+        hasta = std::min(hasta, uint32_t(std::ceil(std::clamp(maximo[1], 0.0f, 8192.0f) * pase_escala_ * por)));
+      }
+      static uint32_t logged = 0;
+      if (logged < 40 && hasta > 640 && grows()) {
+        ++logged;
+        REXLOG_CAT_INFO(rex::log::deko, "[deko3d] rows in use up to {}: base {:03X}, PS {:016X}, primitive {}, viewport {:.0f} + {:.0f}, scissor {} + {}",
+                        hasta, uint32_t(claves[claves[0] ? 0 : 4] >> 24) & 0xFFF, ps ? InfoDe(*ps).huella : 0, tipo, viewport[1], viewport[3],
+                        tijera.y, tijera.height);
+      }
+    }
     if (ms_activo_) {
       for (ImagenDk* imagen : imagenes_pase_) {
         if (imagen) {

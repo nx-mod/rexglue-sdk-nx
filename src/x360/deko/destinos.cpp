@@ -1069,6 +1069,7 @@ bool RenderDk::DeferDepthClear(const uint32_t* r, uint32_t cuenta) {
   static const bool aplazar = rex::x360::GetDekoSettings().borrado_z_aplazado.Get();
   if (!aplazar || consulta_abierta_ || (d & 0x7FF) != 0x777 || ((d >> 14) & 0x7) != 2 || ((estencil >> 16) & 0xFF) != 0xFF ||
       msaa == 1 || cuenta != 3) {
+    ++refused_state_;
     return false;
   }
   // BorradoRapidoD3D has checked the fetch constant and its size: x, y, z and the colour, 7 floats a vertex.
@@ -1098,6 +1099,11 @@ bool RenderDk::DeferDepthClear(const uint32_t* r, uint32_t cuenta) {
   const float y0 = std::min({v[0][1], v[1][1], v[2][1]}), y1 = std::max({v[0][1], v[1][1], v[2][1]}) * lado;
   const uint32_t alto = Escalar(uint32_t(std::max(0.0f, y1 + 0.5f)), profundidad->octavos);
   if (!(x0 <= 0.5f && y0 <= 0.5f && x1 + 80.0f >= float(pitch)) || !alto || alto < profundidad->alto_usado) {
+    const bool rows = alto && alto < profundidad->alto_usado;
+    if ((rows ? refused_rows_ : refused_shape_)++ < 4) {
+      REXLOG_CAT_INFO(rex::log::deko, "[deko3d] depth clear not deferred: {:03X}, {:.0f},{:.0f} to {:.0f},{:.0f} of pitch {}, {} rows in use",
+                      info & 0xFFF, x0, y0, x1, y1, pitch, profundidad->alto_usado);
+    }
     return false;
   }
   SombraMinimoAntesDeBorrar(*profundidad);
@@ -4226,7 +4232,7 @@ void RenderDk::InformePeriodico() {
       "[deko3d] por fotograma: GPU sombras {:.2f} ms, escena {:.2f}, reflejo {:.2f}, 320 {:.2f}, menores {:.2f}, copias "
       "{:.2f}, borrados {:.2f}, resto {:.2f}, escena sin profundidad {:.2f}, GPU parada entre trabajos {:.2f}; el anillo "
       "espero a la GPU {:.2f} ms; borrados saltados {:.1f}; dibujos con Z temprana {:.0f}, tardia por escribir estencil {:.0f}, "
-      "early Z with the stencil already written {:.0f} (totals: no first draw {}, other value {}, foreign stencil {}); drawn depth clears deferred, total {}",
+      "early Z with the stencil already written {:.0f} (totals: no first draw {}, other value {}, foreign stencil {}); drawn depth clears deferred, total {} (not: state {}, shape {}, rows {})",
       ms(kGpuSombras), ms(kGpuEscena), ms(kGpuReflejo), ms(kGpu320), ms(kGpuMenores), ms(kGpuCopias), ms(kGpuBorrados),
       ms(kGpuOtros), ms(kGpuEscenaSinProfundidad), ms(kGpuHuecoEntreTrabajos),
       double(nucleo_.NsEsperandoValla() - informe_espera_ns_) / 1e6 / fotogramas,
@@ -4234,7 +4240,7 @@ void RenderDk::InformePeriodico() {
       double(dibujos_z_temprana_ - informe_z_temprana_) / fotogramas,
       double(dibujos_z_tardia_estencil_ - informe_z_tardia_estencil_) / fotogramas,
       double(matched_early_z_draws_ - report_matched_early_z_) / fotogramas, match_no_first_, match_other_value_, match_foreign_stencil_,
-      drawn_depth_clears_);
+      drawn_depth_clears_, refused_state_, refused_shape_, refused_rows_);
   X360_INFORME("[deko3d] baked booleans: {:.0f} draws per frame, shader code {:.1f} MB",
                double(baked_boolean_draws_ - report_baked_booleans_) / fotogramas,
                double(nucleo_.CodeBytes()) / 1048576.0);

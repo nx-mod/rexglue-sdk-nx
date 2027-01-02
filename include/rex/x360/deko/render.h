@@ -260,6 +260,7 @@ class RenderDk final : public DestinosNativos {
   // The depth part of that same clear: pending too if it is a whole one (true: nothing left to draw).
   bool DeferDepthClear(const uint32_t* r, uint32_t cuenta);
   uint64_t drawn_depth_clears_ = 0;
+  uint64_t refused_state_ = 0, refused_shape_ = 0, refused_rows_ = 0;  // why others were not, since the start
   bool BorradoRapidoD3D(const uint32_t* r, uint32_t cuenta);
   uint64_t borrados_rapidos_ = 0;
   void TraerBaldosas(ImagenDk& imagen, uint32_t filas);
@@ -494,15 +495,15 @@ class RenderDk final : public DestinosNativos {
       uint32_t especializacion = 0, variante = 0;
       uint64_t firmadas = 0;
       const DkShader* shader = nullptr;
-    };
       uint64_t arrivals = 0;  // of a stand-in: shader_arrivals_ when it was chosen
+    };
     Ultimo ultimos[8];
     uint32_t siguiente_ultimo = 0;
-  };
     Ultimo stand_ins[8];  // drawing for versions still to be compiled (ShaderDe)
     uint32_t next_stand_in = 0;
-  InfoShader& InfoDe(const EntradaShader& entrada);
+  };
   uint64_t shader_arrivals_ = 1;  // compiled shaders added to the cache
+  InfoShader& InfoDe(const EntradaShader& entrada);
 
   // ---- Memory export (Halo 3's particles, light visibility tests, water). A draw whose vertex shader exports gets a
   // region of its work slot's record buffer (binding 15, the shader's xeno_memexport): (guest byte address, dword) pairs.
@@ -677,6 +678,7 @@ class RenderDk final : public DestinosNativos {
   void LlevarContenido(ImagenDk& origen, ImagenDk& destino, uint32_t formato_destino);
   // The corner rectangle (game pixels) that the draw about to bind its pass paints over for certain, or nothing:
   // LlevarContenido does not carry what is under it.
+  bool ScreenRectangle(const PeticionDibujo& p, uint64_t microcodigo, float minimo[2], float maximo[2]) const;
   void FindCoveredArea(const PeticionDibujo& p, const uint64_t claves[5], uint32_t pitch, uint32_t mascaras, bool descarta);
   uint32_t covered_width_ = 0, covered_height_ = 0;
   std::unordered_map<uint64_t, ImagenDk> profundidades_;
