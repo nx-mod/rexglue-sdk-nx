@@ -119,8 +119,7 @@ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
         REXAPU_INFO("XMA: {} decodes in 10 s finished by the thread that needed them", late);
       }
     }
-    // The contexts just kicked, without a pass over every one. The full pass below is for contexts
-    // enabled without a mark.
+    // The contexts just kicked, without a pass over every one.
     for (u32 word = 0; word < pending_.size(); ++word) {
       for (u32 bits = pending_[word].exchange(0, std::memory_order_acquire); bits;
            bits &= bits - 1) {
@@ -134,6 +133,9 @@ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
     if (did_work && !paused_) {
       continue;
     }
+#if !REX_PLATFORM_SWITCH
+    // For contexts enabled without a mark. On the Switch every kick leaves one, and to look at the 320 of them, each in
+    // its own cold cache line, before every sleep was 15 % of this thread's work in Halo 3's fights.
     for (u32 n = 0; n < kContextCount && !stop.stop_requested(); n++) {
       XMAContext& context = contexts_[n];
       bool worked = context.Work();
@@ -142,6 +144,7 @@ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
       }
       did_work = did_work || worked;
     }
+#endif
 
     if (paused_) {
       pause_fence_.Signal();

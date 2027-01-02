@@ -542,6 +542,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   rango_preparado_ = {primera, primera + 1};
   flotante_preparada_ = false;
   octavos_preparados_ = 8;
+  mips_preparados_ = UINT32_MAX;
   if ((f[0] & 0x3) != uint32_t(xenos::FetchConstantType::kTexture)) {
     return VaciaDe(tipo_shader);
   }
@@ -640,6 +641,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   const uint32_t nivel_empaquetado =
       mipmaps && !volumen && ((f[5] >> 11) & 0x1) ? NivelEmpaquetado(ancho, alto) : UINT32_MAX;
   uint32_t nivel_max = 0;
+  uint32_t primer_nivel = 0;
   bool leer_base = true;
   if (mipmaps && !volumen && !apilada && dir_mips != 0) {
     const uint32_t tam_max = Log2Suelo(std::max(ancho, alto));
@@ -650,6 +652,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
         nivel_min = std::max(nivel_min, 1u);
       }
       leer_base = nivel_min == 0;
+      primer_nivel = nivel_min;
     }
   }
   // Mip regions from dir_mips (GetGuestTextureLayout): rows of 32 blocks from the size rounded up to a power of 2
@@ -681,6 +684,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
     if (dir_mips + extension_mips > kMemoriaFisica) {
       nivel_max = 0;  // the mips would go past memory: base only
       extension_mips = 0;
+      primer_nivel = 0;
       leer_base = true;
     }
   }
@@ -755,6 +759,39 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
     }
   }
 
+  // While its memory is short, the game draws a texture from its second level on, and reads the first one from the disc
+  // again later, often to another place: blurred for a while, and two uploads. One that was drawn whole stays whole
+  // meanwhile, if its smaller levels, which both share, are still the same. What the game does here and the idea are
+  // halo-3-recomp's (MIT, (c) 2026 George Hunter Shipman).
+  const uint32_t claves_mips[5] = {f[0] & 0x800003FC, f[1] & 0xFFF, f[2], nivel_max, f[5] >> 9};
+  const uint64_t clave_mips = extension_mips && !apilada ? XXH3_64bits(claves_mips, sizeof(claves_mips)) : 0;
+  if (clave_mips && primer_nivel == 1 && rex::x360::GetDekoSettings().keep_whole_textures.Get()) {
+    if (const auto entera = enteras_.find(clave_mips); entera != enteras_.end()) {
+      const auto it = texturas_.find(entera->second);
+      bool sigue = it != texturas_.end() && it->second.imagen.viva && it->second.con_contenido;
+      if (sigue && fotograma_ >= it->second.siguiente_mips) {
+        TexturaDk& t = it->second;
+        sigue = XXH3_64bits(memoria_.TranslatePhysical(uint32_t(dir_mips)), size_t(extension_mips)) == t.huella_mips;
+        t.siguiente_mips = fotograma_ + t.intervalo_mips;
+        t.intervalo_mips = std::min<uint32_t>(t.intervalo_mips * 2, kIntervaloMax);
+      }
+      if (sigue) {
+        TexturaDk& t = it->second;
+        t.fotograma = fotograma_;  // in use: SoltarTexturasSiHaceFalta leaves it
+        if (enteras_usadas_++ < 16) {
+          REXLOG_CAT_INFO(rex::log::deko, "[deko3d] textura {:08X} {}x{}: el juego suelta su primer nivel, sigue entera", base, ancho, alto);
+        }
+        ancho_out = t.imagen.ancho;
+        alto_out = t.imagen.alto;
+        rango_preparado_ = {uint32_t(dir_mips), uint32_t(dir_mips + extension_mips)};
+        valido_hasta = std::max(t.siguiente_mips, fotograma_ + 1) - 1;
+        mips_preparados_ = nivel_max << 4;
+        return VistaDe(t.imagen, swizzle, tf.swizzle_host, gamma);
+      }
+      enteras_.erase(entera);
+    }
+  }
+
   TexturaDk& textura = texturas_[clave];
   if (!textura.imagen.viva) {
     // BC: the size in whole blocks, as the Vulkan backend (the shaders' 1/size is the host size).
@@ -785,6 +822,9 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   auto listo = [&]() {
     rango_preparado_.second = std::max(rango_preparado_.second, textura.rango_fin);
     valido_hasta = textura.siguiente > fotograma_ ? textura.siguiente - 1 : fotograma_;
+    if (textura.ultimo_nivel < nivel_max) {
+      mips_preparados_ = primer_nivel | textura.ultimo_nivel << 4;
+    }
     return ranura;
   };
   ancho_out = textura.imagen.ancho;
@@ -1017,6 +1057,23 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
         Avisar(39, "nivel de mip fuera de la memoria: se queda a cero");
         break;
       }
+    }
+    // The game loads only the second level of some textures: what should be the next ones is all zeros, and read as black.
+    // The shape of the water's ripples is one, and a ripple drawn small filled its whole square. Such a texture ends at
+    // its last level with something in it. Found by halo-3-recomp (MIT, (c) 2026 George Hunter Shipman).
+    textura.ultimo_nivel = 15;
+    for (uint32_t n = primer_nivel + 1; primer_nivel && n < img.niveles; ++n) {
+      const uint8_t* const nivel = temporal_.data() + desplazamiento_nivel[n];
+      if (!nivel[0] && !std::memcmp(nivel, nivel + 1, bytes_capa_nivel[n] * capas - 1)) {
+        textura.ultimo_nivel = n - 1;
+        break;
+      }
+    }
+    if (clave_mips && leer_base) {
+      textura.huella_mips = XXH3_64bits(memoria_.TranslatePhysical(uint32_t(dir_mips)), size_t(extension_mips));
+      textura.siguiente_mips = 0;
+      textura.intervalo_mips = 1;
+      enteras_[clave_mips] = clave;
     }
   }
   const uint32_t orden = (f[1] >> 6) & 0x3;

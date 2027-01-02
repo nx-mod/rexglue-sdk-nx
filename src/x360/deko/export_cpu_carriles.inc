@@ -200,13 +200,16 @@ struct Maquina {
   EntornoExport& e;
   std::span<const std::pair<uint32_t, uint32_t>> flujos;
   const uint32_t* r;
+  // What the compiled runs read, all within reach of a load's own offset (64 KB): v's constants come after its other slots.
+  I m;  // the lanes the micro-operations run in
+  uint32_t quarters = N / 4;  // the vectors with a vertex: the compiled runs leave the rest alone
+  Q constants[kRanuras - kRanuraConstantes + 1];  // the last, for the components nobody reads; what the compiled runs read instead of v's: a quarter of the memory
   alignas(64) V v[kRanuras];  // a vector of lanes is a cache line
   V (&reg)[64][4] = *reinterpret_cast<V (*)[64][4]>(&v[kRanuraRegistros]);
   I& pred = reinterpret_cast<I&>(v[kRanuraPred]);
   V* const eA = &v[kRanuraEA];
   V* const eM = &v[kRanuraEM];
   V* const posicion = &v[kRanuraPosicion];
-  I m;  // the lanes the micro-operations run in
   I vivos = {};  // the lanes with a vertex
   I a0 = {}, aL = {};
   int32_t a0_uno = 0, aL_uno = 0;  // the value of all of them, if it is the same (nearly always)
@@ -224,7 +227,17 @@ struct Maquina {
     v[kRanuraCero] = V{};
     v[kRanuraUno] = Todos(1.0f);
     std::memset(static_cast<void*>(eA), 0, sizeof(V) * (kRanuraPosicion - kRanuraEA));
-    for (uint32_t forma = 0; forma < 4; ++forma) {
+    for (const auto& c : p.plain) {
+      const float32x4_t x = Plano(vreinterpretq_f32_u32(vld1q_u32(r + c.registro)));
+      constants[c.place[0]] = Q(vdupq_laneq_f32(x, 0));
+      constants[c.place[1]] = Q(vdupq_laneq_f32(x, 1));
+      constants[c.place[2]] = Q(vdupq_laneq_f32(x, 2));
+      constants[c.place[3]] = Q(vdupq_laneq_f32(x, 3));
+    }
+    if (!runs) {
+      for (const auto& [ranura, registro] : p.sitios[0]) Spread(ranura);
+    }
+    for (uint32_t forma = 1; forma < 4; ++forma) {
       const uint32x4_t y = vdupq_n_u32(forma & 1 ? 0x7FFFFFFFu : UINT32_MAX), x = vdupq_n_u32(forma & 2 ? 0x80000000u : 0);
       for (const auto& [ranura, registro] : p.sitios[forma]) {
         const uint32x4_t b = vreinterpretq_u32_f32(Plano(vreinterpretq_f32_u32(vld1q_dup_u32(r + registro))));
@@ -243,8 +256,6 @@ struct Maquina {
   }
 
   void (*const* compilado)(Maquina&) = nullptr;  // two functions a run: under the mask, and in every lane
-  uint32_t quarters = N / 4;  // the vectors with a vertex: the compiled runs leave the rest alone
-  Q constants[kRanuras - kRanuraConstantes];  // what the compiled runs read instead of v's: a quarter of the memory
 
   void Alu(uint32_t desde, uint32_t hasta);
 
@@ -255,7 +266,7 @@ struct Maquina {
     return !Alguno((a != uno) & vivos);
   }
 
-  void Direccion(const V& x, float mas) {
+  [[gnu::noipa]] void Direccion(const V& x, float mas) {  // one copy, as RelativeVector
     REX_CADA(k) {  // NaN: 0
       const float32x4_t f = vminq_f32(vmaxq_f32(x.q[k], vdupq_n_f32(-256.0f)), vdupq_n_f32(255.0f));
       a0.q[k] = I::Q(vbslq_s32(uint32x4_t(m.q[k]), vcvtq_s32_f32(vrndmq_f32(vaddq_f32(f, vdupq_n_f32(mas)))),
@@ -353,7 +364,67 @@ struct Maquina {
     }
   }
 
-  static void Convierte(const CargaVertice& f, const uint32x4_t* d, float32x4_t* s) {
+  // `count` fetches of the same vertices, one after the other: the lanes' vertices are read once, whole, and each fetch
+  // takes its dwords from there. False, with nothing done but the address, when a lane's does not lie in the buffer.
+  [[gnu::noinline]] bool Vertices(const Instruccion* i, uint32_t count, const I& m) {
+    const Instruccion& first = *i;
+    const uint32_t d0 = r[kRegFetch + first.fetch * 2], d1 = r[kRegFetch + first.fetch * 2 + 1], orden = d1 & 3;
+    const uint32_t base = (d0 & 0x1FFFFFFC) >> 2;
+    const uint32_t limite = std::min(base + ((d1 >> 2) & 0xFFFFFF), e.bytes_memoria >> 2);
+    const uint32_t desde = first.group_from, dwords = first.group_dwords;
+    if ((d0 & 3) != uint32_t(xe::FetchConstantType::kVertex) || orden != 2 || uint64_t(base) + desde + dwords > limite) return false;
+    const V& x = v[first.carga.origen];
+    const uint32x4_t mayor = vdupq_n_u32(limite - dwords - desde - base);
+    uint32x4_t fuera = vdupq_n_u32(0);
+    U lugar = {};
+    for (uint32_t k = 0; k < quarters; ++k) {  // as Vertice
+      float32x4_t t = vrndmq_f32(first.carga.redondea ? vaddq_f32(x.q[k], vdupq_n_f32(0.5f)) : float32x4_t(x.q[k]));
+      t = vminq_f32(vmaxq_f32(t, vdupq_n_f32(-2.0e9f)), vdupq_n_f32(2.0e9f));
+      const uint32x4_t en = vmulq_n_u32(vreinterpretq_u32_s32(vcvtq_s32_f32(t)), first.zancada), mk = uint32x4_t(m.q[k]);
+      fuera = vorrq_u32(fuera, vandq_u32(mk, vcgtq_u32(en, mayor)));
+      lugar.q[k] = U::Q(vandq_u32(mk, en));
+      dir.q[k] = U::Q(vbslq_u32(mk, vaddq_u32(en, vdupq_n_u32(base)), uint32x4_t(dir.q[k])));
+    }
+    if (vmaxvq_u32(fuera)) return false;
+    const uint8_t* const memoria = e.memoria + (size_t(base) + desde) * 4;
+    for (uint32_t l = 0; l < quarters * 4; ++l) {
+      const uint8_t* const en = memoria + size_t(lugar[l]) * 4;
+      __builtin_prefetch(en);
+      __builtin_prefetch(en + dwords * 4 - 4);
+    }
+    uint32x4_t d[N / 4][kLongestVertex + 4];  // a format may look past the dwords somebody reads
+    for (uint32_t k = 0; k < quarters; ++k) {
+      const auto lee = [&](uint32_t l, uint32_t n) {
+        return vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(memoria + (size_t(lugar[k * 4 + l]) + n) * 4)));
+      };
+      for (uint32_t n = 0; n < dwords; n += 4) {
+        const uint32_t en = std::min(n, dwords - 4);  // the last four may be some of the ones before again
+        const uint32x4_t a = lee(0, en), b = lee(1, en), c = lee(2, en), g = lee(3, en);
+        const uint64x2_t ab0 = vreinterpretq_u64_u32(vtrn1q_u32(a, b)), ab1 = vreinterpretq_u64_u32(vtrn2q_u32(a, b));
+        const uint64x2_t cg0 = vreinterpretq_u64_u32(vtrn1q_u32(c, g)), cg1 = vreinterpretq_u64_u32(vtrn2q_u32(c, g));
+        d[k][en] = vreinterpretq_u32_u64(vtrn1q_u64(ab0, cg0));
+        d[k][en + 1] = vreinterpretq_u32_u64(vtrn1q_u64(ab1, cg1));
+        d[k][en + 2] = vreinterpretq_u32_u64(vtrn2q_u64(ab0, cg0));
+        d[k][en + 3] = vreinterpretq_u32_u64(vtrn2q_u64(ab1, cg1));
+      }
+    }
+    for (const Instruccion* const fin = i + count; i != fin; ++i) {
+      const CargaVertice& f = i->carga;
+      const uint32_t en = uint32_t(f.desplazamiento) - desde;
+      for (uint32_t k = 0; k < quarters; ++k) {
+        float32x4_t de[6];
+        if (f.plana) {
+          for (uint32_t c = 0; c < 4; ++c) de[c] = vreinterpretq_f32_u32(c < f.palabras ? d[k][en + c] : vdupq_n_u32(0));
+        } else {
+          Convierte(f, &d[k][en], de);
+        }
+        Guarda(i->destinos, k, uint32x4_t(m.q[k]), de);
+      }
+    }
+    return true;
+  }
+
+  [[gnu::noinline]] static void Convierte(const CargaVertice& f, const uint32x4_t* d, float32x4_t* s) {
     const auto campo = [&](uint32_t c, uint32x4_t w, uint32_t pos, uint32_t ancho) {
       if (f.signo) {
         const int32x4_t i = vshlq_s32(vreinterpretq_s32_u32(vshlq_u32(w, vdupq_n_s32(int32_t(32 - ancho - pos)))),
@@ -574,7 +645,14 @@ struct Maquina {
           Alu(t.desde, t.hasta);
         }
       } else if (t.clase == Instruccion::kVertice) {
-        Vertice(p.codigo[t.desde], m);
+        const Instruccion* const i = &p.codigo[t.desde];
+        if (i->group > 1 && Vertices(i, i->group, m)) {
+          n += i->group - 1;
+        } else {
+          Vertice(*i, m);
+        }
+      } else if (t.clase == Instruccion::kFlush) {
+        Descarga(m);
       } else {
         Textura(p.codigo[t.desde], m);
       }
@@ -790,6 +868,68 @@ template <bool kTodos, Op kOp>
   }
 }
 
+// The four components of a constant by a relative address, into four slots in a row: what the compiled runs call.
+template <bool kLoop>
+[[gnu::noipa]] void RelativeVector(Maquina& q, uint32_t slot, uint32_t which) {
+  const uint32_t* const c = q.r + kRegConstantesVs;
+  V* const d = &q.v[slot];
+  const auto read = [c](uint32_t n) { return Maquina::Plano(vreinterpretq_f32_u32(n < 256 ? vld1q_u32(c + n * 4) : vdupq_n_u32(0))); };
+  if (kLoop ? q.aL_igual : q.a0_igual) {
+    const float32x4_t x = read(which + uint32_t(kLoop ? q.aL_uno : q.a0_uno));
+    const Q s[4] = {vdupq_laneq_f32(x, 0), vdupq_laneq_f32(x, 1), vdupq_laneq_f32(x, 2), vdupq_laneq_f32(x, 3)};
+    _Pragma("GCC unroll 1") for (uint32_t k = 0; k < q.quarters; ++k) {
+      d[0].q[k] = s[0];
+      d[1].q[k] = s[1];
+      d[2].q[k] = s[2];
+      d[3].q[k] = s[3];
+      asm volatile("");
+    }
+    return;
+  }
+  const I& a = kLoop ? q.aL : q.a0;
+  _Pragma("GCC unroll 1") for (uint32_t k = 0; k < q.quarters; ++k) {
+    const auto lane = [&](uint32_t l) { return vreinterpretq_f64_f32(read(which + uint32_t(a.q[k][l]))); };
+    const float64x2_t x0 = lane(0), x1 = lane(1), x2 = lane(2), x3 = lane(3);
+    const float32x4_t a02 = vreinterpretq_f32_f64(vtrn1q_f64(x0, x2)), a13 = vreinterpretq_f32_f64(vtrn1q_f64(x1, x3));
+    const float32x4_t b02 = vreinterpretq_f32_f64(vtrn2q_f64(x0, x2)), b13 = vreinterpretq_f32_f64(vtrn2q_f64(x1, x3));
+    d[0].q[k] = vtrn1q_f32(a02, a13);
+    d[1].q[k] = vtrn2q_f32(a02, a13);
+    d[2].q[k] = vtrn1q_f32(b02, b13);
+    d[3].q[k] = vtrn2q_f32(b02, b13);
+  }
+}
+
+// The lanes under the mask have something in eM<which>. The last thing of a compiled run, so a jump and not a call.
+[[gnu::noipa]] void Mark(Maquina& q, uint32_t which) {
+  q.escritos[which] |= q.m;
+  q.hay_escritos |= 1u << which;
+}
+
+// The long functions for one vector, in one place: a compiled program has some fifty of them, which inlined were half of
+// its code. With the vector calling convention the values around the call stay in registers.
+enum class Long { kExp2, kLog2, kSin, kCos };
+template <Long kWhich>
+[[gnu::noinline, gnu::cold, gnu::aarch64_vector_pcs]] Q LongByLane(Q s, Q a, uint32x4_t rare) {
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (!rare[i]) continue;
+    s[i] = kWhich == Long::kExp2   ? std::exp2(float(a[i]))
+           : kWhich == Long::kLog2 ? std::log2(float(a[i]))
+           : kWhich == Long::kSin  ? std::sin(float(a[i]))
+                                   : std::cos(float(a[i]));
+  }
+  return s;
+}
+template <Long kWhich>
+[[gnu::noinline, gnu::aarch64_vector_pcs]] Q LongOf(Q a, QI active) {
+  uint32x4_t rare;
+  const Q s = kWhich == Long::kExp2   ? Exp2Q(a, rare)
+              : kWhich == Long::kLog2 ? Log2Q(a, rare)
+              : kWhich == Long::kSin  ? SenoQ<false>(a, rare)
+                                      : SenoQ<true>(a, rare);
+  rare = vandq_u32(rare, uint32x4_t(active));
+  return __builtin_expect(vmaxvq_u32(rare) != 0, 0) ? LongByLane<kWhich>(s, a, rare) : s;
+}
+
 template <bool kTodos, Op kOp, class M>
 [[gnu::always_inline]] inline void HazUna(M& q, const Micro& o) {
   const auto uno = [&](auto f) { Cuartos<kTodos, 1>(q, o, [&](Q a, Q, Q, Q) { return Q(f(a)); }); };
@@ -814,6 +954,7 @@ template <bool kTodos, Op kOp, class M>
     uno([&](Q a) { return (QI(a) & y) ^ x; });
   }
   if constexpr (kOp == Op::kConstanteA0 || kOp == Op::kConstanteAL) RelativeConstant<kTodos, kOp>(q, o);
+  constexpr bool kOneVector = !std::is_same_v<M, Maquina>;  // a compiled run's
   if constexpr (kOp == Op::kSatura) {
     uno([](Q a) {
       a = QElige(a > 0.0f, a, Q{});  // NaN: 0
@@ -864,17 +1005,31 @@ template <bool kTodos, Op kOp, class M>
       return QElige((ps != -FLT_MAX) & finito(ps) & finito(b) & (b > 0.0f), QMul(a, ps), QTodos(-FLT_MAX));
     });
   }
-  if constexpr (kOp == Op::kExp) Escribe<kTodos>(q, q.v[o.d], Exp2(q.m, a));
-  if constexpr (kOp == Op::kLog) Escribe<kTodos>(q, q.v[o.d], Log2(q.m, a));
-  if constexpr (kOp == Op::kLogc) {
-    const V n = Log2(q.m, a);
-    Escribe<kTodos>(q, q.v[o.d], Elige(n == -INFINITY, Todos(-FLT_MAX), n));
-  }
-  if constexpr (kOp == Op::kSin) {
-    Escribe<kTodos>(q, q.v[o.d], CadaQ(q.m, a, SenoQ<false>, [](float f) { return std::sin(f); }));
-  }
-  if constexpr (kOp == Op::kCos) {
-    Escribe<kTodos>(q, q.v[o.d], CadaQ(q.m, a, SenoQ<true>, [](float f) { return std::cos(f); }));
+  if constexpr (kOneVector) {
+    const auto lejos = [&]<Long kWhich>() { uno([&](Q x) { return LongOf<kWhich>(x, q.m.q[0]); }); };
+    if constexpr (kOp == Op::kExp) lejos.template operator()<Long::kExp2>();
+    if constexpr (kOp == Op::kLog) lejos.template operator()<Long::kLog2>();
+    if constexpr (kOp == Op::kSin) lejos.template operator()<Long::kSin>();
+    if constexpr (kOp == Op::kCos) lejos.template operator()<Long::kCos>();
+    if constexpr (kOp == Op::kLogc) {
+      uno([&](Q x) {
+        const Q n = LongOf<Long::kLog2>(x, q.m.q[0]);
+        return QElige(n == -INFINITY, QTodos(-FLT_MAX), n);
+      });
+    }
+  } else {
+    if constexpr (kOp == Op::kExp) Escribe<kTodos>(q, q.v[o.d], Exp2(q.m, a));
+    if constexpr (kOp == Op::kLog) Escribe<kTodos>(q, q.v[o.d], Log2(q.m, a));
+    if constexpr (kOp == Op::kLogc) {
+      const V n = Log2(q.m, a);
+      Escribe<kTodos>(q, q.v[o.d], Elige(n == -INFINITY, Todos(-FLT_MAX), n));
+    }
+    if constexpr (kOp == Op::kSin) {
+      Escribe<kTodos>(q, q.v[o.d], CadaQ(q.m, a, SenoQ<false>, [](float f) { return std::sin(f); }));
+    }
+    if constexpr (kOp == Op::kCos) {
+      Escribe<kTodos>(q, q.v[o.d], CadaQ(q.m, a, SenoQ<true>, [](float f) { return std::cos(f); }));
+    }
   }
   if constexpr (kOp == Op::kRcpc) uno([](Q a) { return QLimita(1.0f / a, FLT_MAX); });
   if constexpr (kOp == Op::kRcpf) uno([](Q a) { return QLimita(1.0f / a, 0.0f); });
@@ -982,14 +1137,22 @@ void UpdateFootprint(const ProgramaExport& p) {
   // The runner's own code, about as long as it is.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpmf-conversions"
-  add(reinterpret_cast<const void*>(&Maquina::Tramos), 4096);
+  add(reinterpret_cast<const void*>(&Maquina::Tramos), 3072);
+  add(reinterpret_cast<const void*>(&Maquina::Vertices), 1536);
+  add(reinterpret_cast<const void*>(&Maquina::Convierte), 1536);
   add(reinterpret_cast<const void*>(&Maquina::Descarga), 5120);
+  add(reinterpret_cast<const void*>(&Maquina::Direccion), 288);
 #pragma GCC diagnostic pop
   add(reinterpret_cast<const void*>(&Ejecuta), 4096);
-  add(reinterpret_cast<const void*>(&RelativeConstant<true, Op::kConstanteA0>), 320);
-  add(reinterpret_cast<const void*>(&RelativeConstant<true, Op::kConstanteAL>), 320);
+  add(reinterpret_cast<const void*>(&RelativeVector<false>), 192);
+  add(reinterpret_cast<const void*>(&RelativeVector<true>), 192);
+  add(reinterpret_cast<const void*>(&Mark), 104);
+  // The compiled runs go a vector at a time, so they call the ones of that width.
+  add(reinterpret_cast<const void*>(&carriles4::LongOf<carriles4::Long::kSin>), 256);
+  add(reinterpret_cast<const void*>(&carriles4::LongOf<carriles4::Long::kCos>), 256);
   add(kCompilados[p.compilado], kCompiledSizes[p.compilado] * sizeof(void*));
   add(p.flujo.data(), p.flujo.size() * sizeof(Flujo));
+  add(p.plain.data(), p.plain.size() * sizeof(p.plain[0]));
   add(p.tramos.data(), p.tramos.size() * sizeof(Tramo));
   for (const Tramo& t : p.tramos) {
     if (t.clase != Instruccion::kAlu) add(&p.codigo[t.desde], sizeof(Instruccion));

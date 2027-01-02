@@ -239,6 +239,9 @@ class DekoSettings final : public SettingOwner {
               "Renderizador nativo: sube los niveles de mip que trae el juego (como en la Xbox "
               "360). false: solo el nivel base, como antes de la build 136",
               kInitOnly);
+  REX_SETTING(bool, keep_whole_textures, true,
+              "A texture the game draws from its second level on for a while, to save memory, keeps its first one, "
+              "instead of turning blurred and back");
   REX_SETTING(i32, anisotropico, 0,
               "Renderizador nativo (25/09, build 179): filtrado anisotropico de las texturas del "
               "mundo (samplers lineales con mips). 0 = como la Xbox 360 (trilineal, borroso de "
@@ -289,6 +292,9 @@ class DekoSettings final : public SettingOwner {
   REX_SETTING(bool, sin_codigo_de_signos, true,
               "Pixel shaders with the signed-texture code only for the draw's textures that have "
               "signs: the same image, less code. false = the general version always");
+  REX_SETTING(bool, lighter_shaders, true,
+              "Shaders without the work that changes nothing: vertex outputs the pixel shader does not read, the test of each "
+              "constant's index, factors that are 1. The same image, less code. false = the general versions");
   REX_SETTING(bool, muestras_4x, false,
               "The scene's 4x MSAA surfaces (Halo 3's main menu, 2320 samples wide) with their four samples a pixel. "
               "false: one, a quarter of the pixels to blend, clear and copy, without the smooth edges",

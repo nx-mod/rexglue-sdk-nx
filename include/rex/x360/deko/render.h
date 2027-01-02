@@ -145,6 +145,12 @@ struct TexturaDk {
   std::array<uint64_t, 6> caras_version{};  // a cubemap of resolved faces: the version of each face it holds
   uint32_t rango_inicio = 0, rango_fin = 0;  // the guest bytes its last check read (base level)
   uint64_t serie_export = 0;                 // RenderDk::export_serie_ at its last check
+  uint32_t ultimo_nivel = 15;                // the levels after it are not in the game's memory (PrepararTextura)
+  // For RenderDk::enteras_: the fingerprint of its smaller levels, and when the texture that stands for it while the
+  // game draws without its first level looks at them again.
+  uint64_t huella_mips = 0;
+  uint64_t siguiente_mips = 0;
+  uint32_t intervalo_mips = 1;
 };
 
 // The vertex input of a vertex shader with the fetches D3D patched into it (the Vulkan backend's EntradaVertices,
@@ -265,6 +271,7 @@ class RenderDk final : public DestinosNativos {
   bool rop_sin_barrera_ = true;
   bool copia3d_pendiente_ = false;
   uint64_t copias_3d_ = 0, barreras_fragmentos_ = 0, contenidos_llevados_ = 0;
+  std::pair<uint64_t, uint64_t> vertex_barrier_{};  // the frame and barreras_fragmentos_ at the last Primitives barrier
   DkShader fs_copia_color_{}, fs_copia_profundidad_{}, fs_estencil_{}, fs_estencil_exportado_{};
   std::array<DkShader, 8> fs_estencil_escalado_{};  // by octavos
   bool fs_copia_color_valido_ = false, fs_copia_profundidad_valido_ = false, fs_estencil_valido_ = false;
@@ -472,7 +479,11 @@ class RenderDk final : public DestinosNativos {
     // The storage buffers it can read as hardware attributes instead, and that vertex state (kSpecAtributos).
     uint32_t buffers_atributos = 0;
     std::unique_ptr<EntradaVerticesDk> por_atributos;
-    const DkShader* con_atributos = nullptr;  // the loaded shader that does
+    std::vector<const DkShader*> con_atributos;  // the loaded versions that do
+    uint32_t outputs_written = 0;  // vertex shader of the translator: the locations it writes
+    // Pixel shader: the components its loaded versions read of the vertex shader's outputs (deko::ReadInputs).
+    uint64_t inputs_read = 0;
+    bool inputs_known = false;
     bool exporta = false;  // a vertex shader that writes memory (memory export)
     bool exporta_cruda = false;  // it stores its exports unpacked (xeno_memexport_crudo)
     // It writes memory and its translation does not (the shader is too large for uam with that code): only the CPU
@@ -831,6 +842,9 @@ class RenderDk final : public DestinosNativos {
   std::pair<uint32_t, uint32_t> rango_preparado_{};  // PrepararTextura's last answer: the guest bytes it depends on
   bool flotante_preparada_ = false;  // and whether it is a resolved texture kept as float
   uint32_t octavos_preparados_ = 8;  // and its scale
+  uint32_t mips_preparados_ = UINT32_MAX;  // and its first and last level (4 bits each) if not the fetch constant's
+  std::unordered_map<uint64_t, uint64_t> enteras_;  // whole textures in texturas_, by where their smaller levels are
+  uint64_t enteras_usadas_ = 0;
   uint64_t texturas_preparadas_ = 0, informe_texturas_preparadas_ = 0, informe_generacion_texturas_ = 0;
 
   // Shaders

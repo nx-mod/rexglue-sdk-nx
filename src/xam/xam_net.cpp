@@ -744,6 +744,13 @@ u32 NetDll_XNetQosListen_entry([[maybe_unused]] u32 caller, [[maybe_unused]] Map
   return kernel::X_ERROR_FUNCTION_FAILED;
 }
 
+// The keys, secure addresses and quality lookups of Xbox Live and System Link, without a network: what the title
+// got while these were stubs, the caller argument (1), which it reads as an error or a connection that never comes.
+// A title with a network of its own gives them another body (ReplaceXAMBody).
+u32 NetDll_NoNetwork_entry(u32 caller) {
+  return caller;
+}
+
 u32 NetDll_inet_addr_entry(MappedString addr_ptr) {
   if (!addr_ptr) {
     return -1;
@@ -1261,6 +1268,15 @@ REX_XAM_BODY(__imp__NetDll_XNetDnsRelease, rex::xam::NetDll_XNetDnsRelease_entry
 REX_XAM_BODY(__imp__NetDll_XNetQosServiceLookup, rex::xam::NetDll_XNetQosServiceLookup_entry)
 REX_XAM_BODY(__imp__NetDll_XNetQosRelease, rex::xam::NetDll_XNetQosRelease_entry)
 REX_XAM_BODY(__imp__NetDll_XNetQosListen, rex::xam::NetDll_XNetQosListen_entry)
+REX_XAM_BODY(__imp__NetDll_XNetConnect, rex::xam::NetDll_NoNetwork_entry)
+REX_XAM_BODY(__imp__NetDll_XNetCreateKey, rex::xam::NetDll_NoNetwork_entry)
+REX_XAM_BODY(__imp__NetDll_XNetGetConnectStatus, rex::xam::NetDll_NoNetwork_entry)
+REX_XAM_BODY(__imp__NetDll_XNetQosGetListenStats, rex::xam::NetDll_NoNetwork_entry)
+REX_XAM_BODY(__imp__NetDll_XNetQosLookup, rex::xam::NetDll_NoNetwork_entry)
+REX_XAM_BODY(__imp__NetDll_XNetRegisterKey, rex::xam::NetDll_NoNetwork_entry)
+REX_XAM_BODY(__imp__NetDll_XNetServerToInAddr, rex::xam::NetDll_NoNetwork_entry)
+REX_XAM_BODY(__imp__NetDll_XNetUnregisterInAddr, rex::xam::NetDll_NoNetwork_entry)
+REX_XAM_BODY(__imp__NetDll_XNetUnregisterKey, rex::xam::NetDll_NoNetwork_entry)
 REX_XAM_BODY(__imp__NetDll_inet_addr, rex::xam::NetDll_inet_addr_entry)
 REX_XAM_BODY(__imp__NetDll_socket, rex::xam::NetDll_socket_entry)
 REX_XAM_BODY(__imp__NetDll_closesocket, rex::xam::NetDll_closesocket_entry)

@@ -115,12 +115,12 @@ struct alignas(16) Micro {
   uint16_t d = kRanuraNada, s[4] = {kRanuraCero, kRanuraCero, kRanuraCero, kRanuraCero};
   uint16_t cuantas = 1;  // this one and the ones after it of the same operation: one jump for all of them
 };
-constexpr int kCompiledFormat = 2;  // of what export_compilador.cpp writes: raised when a file made before no longer fits
+constexpr int kCompiledFormat = 4;  // of what export_compilador.cpp writes: raised when a file made before no longer fits
 struct ConstanteUsada {
   uint8_t indice, comp;
   bool absoluta, negada;
 };
-// Consecutive instructions run under the same mask: ALU micro-operations, or one fetch.
+// Consecutive instructions run under the same mask: ALU micro-operations, one fetch, or the exports before an alloc.
 struct Tramo {
   uint8_t clase = 0, predicado = 0;
   uint32_t desde = 0, hasta = 0;  // in ProgramaExport::micro, or `desde` in codigo
@@ -150,7 +150,7 @@ struct CargaVertice {
   bool redondea = false, signo = false, norma = false, sin_cero = false;
 };
 struct Instruccion {
-  enum Clase : uint8_t { kAlu, kVertice, kTextura } clase = kAlu;
+  enum Clase : uint8_t { kAlu, kVertice, kTextura, kFlush } clase = kAlu;
   uint8_t predicado = 0;  // 1: where it is true, 2: where it is false
   // ALU
   uc::AluVectorOpcode vop{};
@@ -164,7 +164,14 @@ struct Instruccion {
   CargaVertice carga;
   Destinos destinos;
   uint8_t fetch = 0, zancada = 0;  // the full fetch's constant and stride
+  // Of the first of several vertex fetches in a row of the same vertex: how many, and the dwords of it they read.
+  uint8_t group = 0, group_from = 0, group_dwords = 0;
   bool mini = false;
+};
+constexpr uint32_t kLongestVertex = 64;  // dwords read by a group of fetches
+// A float constant read by number, as it is: where each component goes in Maquina::constants.
+struct PlainConstant {
+  uint16_t registro = 0, place[4] = {};
 };
 struct Flujo {
   uint8_t op = 0;
@@ -185,6 +192,7 @@ struct ProgramaExport {
   std::vector<Micro> micro;
   std::vector<ConstanteUsada> constantes;  // the float constants read by number, from kRanuraConstantes on
   std::array<std::vector<std::pair<uint16_t, uint16_t>>, 4> sitios;  // their slots and registers: 1 absolute, 2 negated
+  std::vector<PlainConstant> plain;  // sitios[0], a register at a time
   std::vector<uint16_t> spread;  // the constants a compiled program also wants in every lane: see Maquina::constants
   uint32_t texturas = 0;
   std::array<uint32_t, 3> vertices{};
@@ -210,6 +218,8 @@ namespace {
 // and the position of those with life left (dword 4 above 0) and writes all of them back where they were.
 constexpr uint64_t kParticleStep = 0x6A7D5E46BA03F4F9ull;
 void Bajar(ProgramaExport& p);
+void JoinSteps(ProgramaExport& p);
+void GroupFetches(ProgramaExport& p);
 uint64_t Huella(const ProgramaExport& p);
 int32_t Compilado(uint64_t huella);  // its place among the compiled ones, or -1
 }
@@ -493,6 +503,7 @@ std::shared_ptr<const ProgramaExport> CompilarExport(std::span<const uint32_t> m
   if (p->registros > 64) {
     return no("demasiados registros");
   }
+  JoinSteps(*p);
   Bajar(*p);
   p->huella = Huella(*p);
   p->compilado = Compilado(p->huella);
@@ -788,11 +799,29 @@ struct Bajador {
            (i.sop >= So::kSetpEq && i.sop <= So::kSetpRstr);
   }
 
+  // Whether the exec n always runs right after the one before it, in the same lanes: no one jumps to it.
+  bool Follows(size_t n) const {
+    const auto always = [](const Flujo& f) { return uc::ControlFlowOpcode(f.op) == uc::ControlFlowOpcode::kExec && !f.condicion; };
+    return n && always(p.flujo[n]) && always(p.flujo[n - 1]) && !p.flujo[n - 1].fin &&
+           std::none_of(p.flujo.begin(), p.flujo.end(), [n](const Flujo& f) {
+             const auto op = uc::ControlFlowOpcode(f.op);
+             return f.destino == n && (op == uc::ControlFlowOpcode::kCondJmp || op == uc::ControlFlowOpcode::kLoopStart ||
+                                       op == uc::ControlFlowOpcode::kLoopEnd);
+           });
+  }
+
   void Todo() {
-    for (Flujo& f : p.flujo) {
+    size_t leads = 0;  // the exec that takes the runs of the ones that follow it: an exec has six instructions at most
+    bool sigue = false;  // the next instruction may join the last run
+    for (size_t k = 0; k < p.flujo.size(); ++k) {
+      Flujo& f = p.flujo[k];
       if (uc::ControlFlowOpcode(f.op) != uc::ControlFlowOpcode::kExec) continue;
+      const bool follows = Follows(k);
+      if (!follows) {
+        leads = k;
+        sigue = false;
+      }
       const uint32_t primero = uint32_t(p.tramos.size());
-      bool sigue = false;  // the next instruction may join the last run
       for (uint32_t n = f.desde; n < f.hasta; ++n) {
         const Instruccion& i = p.codigo[n];
         if (i.clase != Instruccion::kAlu) {
@@ -811,8 +840,9 @@ struct Bajador {
         }
         sigue = !i.predicado || !CambiaPred(i);
       }
-      f.desde = uint16_t(primero);
+      f.desde = uint16_t(follows ? p.tramos.size() : primero);
       f.hasta = uint16_t(p.tramos.size());
+      p.flujo[leads].hasta = f.hasta;
     }
     for (const Tramo& t : p.tramos) {
       if (t.clase != Instruccion::kAlu) continue;
@@ -833,7 +863,117 @@ struct Bajador {
   }
 };
 
-void Bajar(ProgramaExport& p) { Bajador{p}.Todo(); }
+void Bajar(ProgramaExport& p) {
+  Bajador{p}.Todo();
+  for (const auto& [ranura, registro] : p.sitios[0]) {
+    const uint16_t de = registro & ~3;
+    auto en = std::find_if(p.plain.begin(), p.plain.end(), [&](const PlainConstant& c) { return c.registro == de; });
+    if (en == p.plain.end()) {
+      constexpr uint16_t kNobody = kRanuras - kRanuraConstantes;
+      en = p.plain.insert(en, {de, {kNobody, kNobody, kNobody, kNobody}});
+    }
+    en->place[registro & 3] = uint16_t(ranura - kRanuraConstantes);
+  }
+  GroupFetches(p);
+}
+
+// Finds the vertex fetches in a row that read the same vertex: Halo 3's particles take their 20 dwords in 11 fetches.
+void GroupFetches(ProgramaExport& p) {
+  for (const Flujo& step : p.flujo) {
+    for (uint32_t n = step.desde; n < step.hasta; ++n) {
+      if (p.tramos[n].clase != Instruccion::kVertice) continue;
+      Instruccion& first = p.codigo[p.tramos[n].desde];
+      if (first.mini) continue;
+      int32_t from = INT32_MAX, to = 0;
+      bool moved = false;  // the index was written over
+      uint32_t count = 0;
+      for (uint32_t k = n; k < step.hasta && !moved; ++k) {
+        const Tramo& t = p.tramos[k];
+        if (t.clase != Instruccion::kVertice || t.predicado != p.tramos[n].predicado || t.desde != p.tramos[n].desde + count) break;
+        const Instruccion& i = p.codigo[t.desde];
+        if (i.fetch != first.fetch || i.zancada != first.zancada || i.carga.desplazamiento < 0 ||
+            (!i.mini && (i.carga.origen != first.carga.origen || i.carga.redondea != first.carga.redondea))) {
+          break;
+        }
+        const int32_t a = std::min(from, i.carga.desplazamiento), b = std::max(to, i.carga.desplazamiento + i.carga.palabras);
+        if (b - a > int32_t(kLongestVertex) || a > 255) break;
+        from = a, to = b;
+        ++count;
+        for (uint32_t c = 0; c < i.destinos.cuantos; ++c) moved |= i.destinos.en[c] == first.carga.origen;
+      }
+      if (count > 1 && to - from >= 4) {
+        first.group = uint8_t(count);
+        first.group_from = uint8_t(from);
+        first.group_dwords = uint8_t(to - from);
+      }
+      if (count > 1) n += count - 1;
+    }
+  }
+}
+
+// Joins the steps of the control flow that always run one after the other, so that their operations fall in the same few
+// runs: a run keeps its values in registers, and every step and every run costs the same for one point as for sixteen.
+// Halo 3's particle update has 180 steps and 211 runs, for draws of some 14 points.
+void JoinSteps(ProgramaExport& p) {
+  using Cf = uc::ControlFlowOpcode;
+  const size_t count = p.flujo.size();
+  std::vector<bool> target(count + 1);
+  for (const Flujo& f : p.flujo) {
+    const auto op = Cf(f.op);
+    if (op == Cf::kCondJmp || op == Cf::kLoopStart || op == Cf::kLoopEnd) target[f.destino] = true;
+  }
+  std::vector<Flujo> steps;
+  std::vector<Instruccion> code;
+  std::vector<uint16_t> place(count + 1);  // where each step went
+  bool open = false;  // the last one takes more
+  for (size_t n = 0; n < count; ++n) {
+    Flujo f = p.flujo[n];
+    const auto op = Cf(f.op);
+    const bool idle = op == Cf::kNop || op == Cf::kMarkVSFetchDone;
+    if (target[n]) open = false;
+    if (idle && open) {  // nobody jumps to it
+      place[n] = uint16_t(steps.size() - 1);
+      continue;
+    }
+    if (op == Cf::kExec || op == Cf::kAlloc) {
+      const uint16_t from = uint16_t(code.size());
+      if (op == Cf::kAlloc) {
+        Instruccion flush;
+        flush.clase = Instruccion::kFlush;
+        code.push_back(flush);
+        f = Flujo{};
+        f.op = uint8_t(Cf::kExec);
+      } else {
+        // Every instruction asks for the predicate itself, and only lanes that have it can change it.
+        const bool repeated = f.condicion == 2 && !f.fin &&
+                              std::all_of(p.codigo.begin() + f.desde, p.codigo.begin() + f.hasta,
+                                          [&](const Instruccion& i) { return i.predicado == (f.valor ? 1 : 2); });
+        if (repeated) f.condicion = 0, f.valor = false;
+        code.insert(code.end(), p.codigo.begin() + f.desde, p.codigo.begin() + f.hasta);
+      }
+      f.desde = from;
+      f.hasta = uint16_t(code.size());
+      if (open && steps.back().condicion == f.condicion && f.condicion != 2 &&
+          (!f.condicion || (steps.back().booleano == f.booleano && steps.back().valor == f.valor))) {
+        steps.back().hasta = f.hasta;
+        steps.back().fin = f.fin;
+        place[n] = uint16_t(steps.size() - 1);
+      } else {
+        place[n] = uint16_t(steps.size());
+        steps.push_back(f);
+      }
+      open = !f.fin;
+      continue;
+    }
+    place[n] = uint16_t(steps.size());
+    steps.push_back(f);
+    open = false;
+  }
+  place[count] = uint16_t(steps.size());
+  for (Flujo& f : steps) f.destino = place[f.destino];
+  p.flujo = std::move(steps);
+  p.codigo = std::move(code);
+}
 
 // What the compiled runs depend on: the operations and the runs they are in, not the vertex fetches, which the title's
 // D3D fills in with the layout of the vertices.
@@ -923,7 +1063,8 @@ struct Cuarto {
   I m;
 };
 }
-#define REX_EXPORT_RUN(which) [[gnu::section(".text.export_run." which)]] static
+// One after another with no gaps: what a program takes of the instruction cache matters more than where each begins.
+#define REX_EXPORT_RUN(which) [[gnu::section(".text.export_run." which), gnu::aligned(4)]] static
 #endif
 // The compiled programs run here whatever their points are: this width has the only copy of them.
 #define REX_EXPORT_COMPILED_WIDTH

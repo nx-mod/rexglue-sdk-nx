@@ -96,11 +96,12 @@ uint32_t MascaraEspecializacion(std::span<const uint32_t> espirv);
  *   layout(binding = N) uniform samplerXX ...        textures
  *   layout(std430, binding = N) readonly buffer XenoVf<slot>   storage buffers (Halo 3's element-less vertex fetches)
  *   layout(std140, binding = N) uniform ...          UBOs
- * Every vertex shader output stays (no `salidas`): the translator writes at most 16 and uam drops the dead ones only
- * as far as it can without linking.
+ * `outputs_read` (vertex shaders): the components of each output that the pixel shader reads, 4 bits per location
+ * (ReadInputs). The others are not written, nor is what only fed them computed.
  */
+constexpr uint64_t kAllOutputs = ~0ull;
 GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especializacion, uint64_t firmadas = 0,
-                         const uint32_t* signos = nullptr);
+                         const uint32_t* signos = nullptr, uint64_t outputs_read = kAllOutputs);
 
 // The specialization bits the translator's GLSL reads (shader_common.glsl): 1/size for both stages, the alpha test
 // and its function for pixel shaders.
@@ -121,6 +122,21 @@ constexpr uint32_t kSpecParche = 1u << 11;
 // Specialization bit of a vertex shader that reads its vertices as hardware attributes (GlslDeko::atributos_vf) where it
 // reads them at the draw's own vertex index: 18-20 % fewer instructions in Halo 3's foliage, and no memory loads.
 constexpr uint32_t kSpecAtributos = 1u << 12;
+// Specialization bit of both stages: the constants are read without testing the index (the buffer is bound with its exact
+// 256 registers, and the hardware gives 0 outside it, which is what the test did), and a vertex shader leaves out the
+// change of clip space the renderer never asks for (shared byte 492 is always 0). The same image with fewer
+// instructions: every constant read in a light's loop cost four more.
+constexpr uint32_t kSpecLean = 1u << 13;
+// Specialization bit of a pixel shader drawn on plain targets: no exponent bias (its outputs are not multiplied by 1) and
+// one host pixel per guest pixel (its position is not divided by 1).
+constexpr uint32_t kSpecPlainTargets = 1u << 14;
+
+// The components a compiled pixel shader (a DKSH) reads of what the vertex shader gives it, 4 bits per location, from
+// the program header the hardware itself goes by. kAllOutputs if it is not a pixel shader.
+uint64_t ReadInputs(std::span<const uint8_t> dksh);
+// `read` as a vertex shader's variant: of the outputs in `written` (one bit per location), whole prefixes (x, xy, xyz or
+// xyzw), so that fewer variants are told apart.
+uint64_t OutputPrefixes(uint64_t read, uint32_t written);
 
 }  // namespace rex::deko3d
 

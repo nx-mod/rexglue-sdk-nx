@@ -125,6 +125,16 @@ void Dispatcher::Complete(u32 overlapped, const CompletionOptions& options) {
   CompleteOverlappedEx(overlapped, options.result, ExtendedError(options), Length(options));
 }
 
+void Dispatcher::BeginPending(u32 overlapped) {
+  auto ptr = StateOf(runtime_).GetAddressSpace()->TranslateVirtual(overlapped);
+  XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
+  XOverlappedSetContext(ptr, KernelThread::GetCurrentThreadHandle());
+}
+
+void Dispatcher::CompletePending(u32 overlapped, const CompletionOptions& options) {
+  CompleteOverlappedEx(overlapped, options.result, ExtendedError(options), Length(options));
+}
+
 void Dispatcher::CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<void()> work,
                                   const CompletionOptions& options,
                                   rex::MoveOnlyFunction<void()> pre,

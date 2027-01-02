@@ -201,6 +201,15 @@ X_STATUS FileObject::Read(TitleRuntime& runtime, u32 buffer_address, u32 buffer_
                       apc_context, notify_completion);
 }
 
+void FileObject::NotifyReadCompleted(TitleRuntime& runtime, u32 apc_context, X_STATUS status,
+                                     u32 bytes_read) {
+  IONotification notify{};
+  notify.apc_context = apc_context;
+  notify.num_bytes = bytes_read;
+  notify.status = status;
+  NotifyIOCompletionPorts(runtime, *this, notify);
+}
+
 X_STATUS FileObject::ReadScatter(TitleRuntime& runtime, u32 segments_address, u32 length,
                                  u64 byte_offset, u32* out_bytes_read, u32 apc_context) {
   std::lock_guard<std::mutex> lock(file_lock);

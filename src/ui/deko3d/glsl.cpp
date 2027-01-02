@@ -4,8 +4,11 @@
 
 #include <spirv_glsl.hpp>
 
+#include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 
 namespace rex::deko3d {
@@ -306,7 +309,94 @@ GlslDeko SpirvAGlsl(std::span<const uint32_t> espirv, uint32_t especializacion, 
 
 uint32_t MascaraTraductor(bool vertices) {
   constexpr uint32_t kInvTamano = 1u << 9, kAlfa = (1u << 1) | (7u << 16);  // shader_common.glsl's SPEC_CONSTANT_*
-  return vertices ? kInvTamano | kSpecParche | kSpecAtributos : kInvTamano | kAlfa | kSpecSinSignos;
+  return kSpecLean | (vertices ? kInvTamano | kSpecParche | kSpecAtributos : kInvTamano | kAlfa | kSpecSinSignos | kSpecPlainTargets);
+}
+
+uint64_t ReadInputs(std::span<const uint8_t> dksh) {
+  // uam's DkshHeader: magic, header_sz, control_sz... The code section starts at control_sz with the program header
+  // at 0x30, whose byte 24 on is the interpolation of each generic input, 2 bits per component (0: not read).
+  uint32_t cabecera[3];
+  if (dksh.size() < sizeof(cabecera)) return kAllOutputs;
+  std::memcpy(cabecera, dksh.data(), sizeof(cabecera));
+  const size_t sph = size_t(cabecera[2]) + 0x30;
+  constexpr uint32_t kPixel = 2;  // the header's type
+  if (sph + 24 + 32 > dksh.size() || (dksh[sph] & 31) != kPixel) return kAllOutputs;
+  uint64_t read = 0;
+  for (uint32_t i = 0; i < 16; ++i) {
+    for (uint32_t c = 0; c < 4; ++c) {
+      if ((dksh[sph + 24 + i] >> (2 * c)) & 3) read |= uint64_t(1) << (4 * i + c);
+    }
+  }
+  return read;
+}
+
+uint64_t OutputPrefixes(uint64_t read, uint32_t written) {
+  uint64_t r = 0;
+  for (uint32_t i = 0; i < 16; ++i) {
+    const uint32_t n = uint32_t(read >> (4 * i)) & 0xF;
+    if ((written >> i) & 0x1) r |= uint64_t((1u << std::bit_width(n)) - 1) << (4 * i);
+  }
+  return r;
+}
+
+// kSpecLean in the text. What does not have the translator's exact form stays as it is.
+static void Lean(std::string& glsl) {
+  constexpr std::string_view kTest = "(INDEX) select((INDEX) < ";
+  for (size_t at = glsl.find(kTest); at != std::string::npos; at = glsl.find(kTest, at + 1)) {
+    const size_t fin = glsl.find('\n', at);
+    const std::string linea = glsl.substr(at, fin - at);
+    unsigned cuantos = 0, primero = 0, ultimo = 0;
+    char etapa[8] = {};
+    int largo = 0;
+    if (std::sscanf(linea.c_str(), "(INDEX) select((INDEX) < %u, g_Ubo%7[A-Za-z].v[%u + min(INDEX, %u)], 0.0)%n", &cuantos, etapa,
+                    &primero, &ultimo, &largo) == 4 &&
+        largo && size_t(largo) == linea.size() && primero + cuantos == 256 && ultimo + 1 == cuantos) {
+      glsl.replace(at, linea.size(),
+                   "(INDEX) g_Ubo" + std::string(etapa) + ".v[" + (primero ? std::to_string(primero) + " + " : "") + "(INDEX)]");
+    }
+  }
+  constexpr std::string_view kClip = "\toPos.z = lerp(oPos.z, (oPos.z + oPos.w) * 0.5, NFSMW_COMPARTIDA_FLOAT(492));\n";
+  if (const size_t at = glsl.find(kClip); at != std::string::npos) glsl.erase(at, kClip.size());
+}
+
+// kSpecPlainTargets in the text: without "oC<n> *= NFSMW_COMPARTIDA_FLOAT(<496 + 4n>);", and with the pixel's scale as 1.
+static void PlainTargets(std::string& glsl) {
+  for (uint32_t i = 0; i < 4; ++i) {
+    const std::string linea = "\toC" + std::to_string(i) + " *= NFSMW_COMPARTIDA_FLOAT(" + std::to_string(496 + 4 * i) + ");\n";
+    for (size_t at; (at = glsl.find(linea)) != std::string::npos;) glsl.erase(at, linea.size());
+  }
+  constexpr std::string_view kScale = "\n#define g_EscalaPixel ";
+  if (const size_t at = glsl.find(kScale); at != std::string::npos) {
+    const size_t value = at + kScale.size();
+    glsl.replace(value, glsl.find('\n', value) - value, "1.0");
+  }
+}
+
+// A vertex shader's outputs cut down to `read` (prefixes): the translator's variables stay as plain globals, and what is
+// read of them is given out at the end. Mesa's front end drops the writes to the rest and everything that only fed them.
+static void CutOutputs(std::string& glsl, uint64_t read) {
+  constexpr std::string_view kMain = "\nvoid main()", kDentro = "\nvoid xeno_vertex()";
+  const size_t m = glsl.find(kMain);
+  if (m == std::string::npos) return;
+  std::string final_part;
+  for (uint32_t i = 0; i < 16; ++i) {
+    const uint32_t n = std::popcount(uint32_t(read >> (4 * i)) & 0xF);
+    const std::string prefijo = "\nlayout(location = " + std::to_string(i) + ") out float4 ";
+    const size_t at = n == 4 ? std::string::npos : glsl.find(prefijo);
+    const size_t fin = at == std::string::npos ? at : glsl.find(';', at);
+    if (fin == std::string::npos || at > glsl.find(kMain)) continue;
+    const std::string nombre = glsl.substr(at + prefijo.size(), fin - at - prefijo.size());
+    std::string nuevo = "\nfloat4 " + nombre;
+    if (n) {
+      static constexpr const char* kTipo[] = {"", "float", "vec2", "vec3"};
+      const std::string salida = "xeOut" + std::to_string(i);
+      nuevo = "\nlayout(location = " + std::to_string(i) + ") out " + kTipo[n] + " " + salida + ";" + nuevo;
+      final_part += "  " + salida + " = " + nombre + "." + std::string("xyzw", n) + ";\n";
+    }
+    glsl.replace(at, fin - at, nuevo);
+  }
+  glsl.replace(glsl.find(kMain), kMain.size(), kDentro);
+  glsl += "\nvoid main() {\n  xeno_vertex();\n" + final_part + "}\n";
 }
 
 // The storage buffers a vertex shader reads at an index that is not r0.x untouched, one bit per binding.
@@ -448,7 +538,7 @@ static std::string ConAtributos(std::string_view texto, const std::vector<Lectur
 }
 
 GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especializacion, uint64_t firmadas,
-                         const uint32_t* signos) {
+                         const uint32_t* signos, uint64_t outputs_read) {
   GlslDeko r;
   r.vertices = vertices;
   // Each `layout(` declaration: its qualifiers, then what follows up to the end of the line.
@@ -582,6 +672,9 @@ GlslDeko GlslDeTraductor(std::string_view texto, bool vertices, uint32_t especia
                    "r0 = float4(float(240 - ((gl_VertexID >> 8) & 255) - (gl_VertexID & 255)), float(gl_VertexID & 255), "
                    "float((gl_VertexID >> 8) & 255), 0.0) / 240.0;");
   }
+  if (especializacion & kSpecLean) Lean(r.glsl);
+  if (!vertices && (especializacion & kSpecPlainTargets)) PlainTargets(r.glsl);
+  if (vertices && outputs_read != kAllOutputs) CutOutputs(r.glsl, outputs_read);
   BuscarComponentesDinamicos(r.glsl, r.avisos);
   return r;
 }

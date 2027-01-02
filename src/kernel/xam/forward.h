@@ -43,6 +43,7 @@ class XAMForward {
  private:
   friend Result<void> BindXAMForwards(std::span<const xam::XAMBody> bodies);
   friend void UnbindXAMForwards();
+  friend PPCFunc* ReplaceXAMBody(std::string_view name, PPCFunc* function);
 
   void ReportMissing() const;
 
@@ -60,6 +61,15 @@ class XAMForward {
 [[nodiscard]] Result<void> BindXAMForwards(std::span<const xam::XAMBody> bodies);
 
 void UnbindXAMForwards();
+
+/**
+ * Gives an export another body, such as a network of the title's own. Call it between the bind and
+ * the title's first call, from ITitleEvents::OnTitleLaunch for instance.
+ *
+ * @param name The export symbol, such as __imp__NetDll_socket.
+ * @return The body it had, to call for what the new one leaves alone, or null for an unknown name.
+ */
+REX_KERNEL_API PPCFunc* ReplaceXAMBody(std::string_view name, PPCFunc* function);
 
 }  // namespace rex::kernel
 

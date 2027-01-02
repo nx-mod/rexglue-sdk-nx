@@ -280,6 +280,8 @@ class XMAContext {
   int PrepareDecoder(int sample_rate, bool is_two_channel);
   void PreparePacket(u32 frame_size, u32 frame_padding);
   bool DecodePacket(AVCodecContext* av_context, const AVPacket* av_packet, AVFrame* av_frame) const;
+  /** Decodes the frame in xma_frame_ to raw_frame_. Returns false when it gives no samples. */
+  bool DecodeFrame(bool is_two_channel);
 
   void StoreContextMerged(const XMA_CONTEXT_DATA& data, const XMA_CONTEXT_DATA& initial_data,
                           u8* context_ptr);
@@ -309,8 +311,10 @@ class XMAContext {
 
   /** Holds two packets of data for split frame handling. */
   std::array<u8, size_t{kBytesPerPacketData} * 2> input_buffer_;
-  /** First byte holds the bit offset */
-  std::array<u8, 1 + 4096> xma_frame_;
+  /** The decoder reads ahead of the bits it uses, this much past the end (AV_INPUT_BUFFER_PADDING_SIZE). */
+  static constexpr size_t kFramePadding = 64;
+  /** First byte holds the bit offset. A frame of kMaxFrameLength bits starts at any bit of the second. */
+  std::array<u8, 1 + 4097 + kFramePadding> xma_frame_;
   /** Decoded output frame, up to two channels. */
   std::array<u8, size_t{kBytesPerFrameChannel} * 2> raw_frame_;
 
@@ -319,6 +323,7 @@ class XMAContext {
 
   u8 loop_frame_output_limit_ = 0;
   bool loop_start_skip_pending_ = false;
+  bool restart_decoder_ = false; /**< The next frame is of a new sound (Switch: the decoder stays open) */
 };
 
 }  // namespace rex::kernel

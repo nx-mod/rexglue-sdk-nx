@@ -14,8 +14,9 @@
 //
 // A title can have its programs compiled ahead of time (export_compilador.cpp, REXGLUE_X360_EXPORT_COMPILADOS in CMake):
 // the same operations without the table of handlers, about 1.4 times as fast. A program that is not among them is
-// interpreted. A draw is a few points and the code of a large program is some 50 KB, out of the caches by the time it
-// runs again: what the last draws used is asked for at the start of each one (PrefetchExport).
+// interpreted. A draw is a few points and the code of a large program is some 30 KB, out of the caches by the time it
+// runs again: it is kept as short as it can be, and what the last draws used is asked for at the start of each one
+// (PrefetchExport).
 #pragma once
 
 #include <array>

@@ -211,6 +211,8 @@ struct FileObject : IOpenedFile {
   REX_KERNEL_API X_STATUS Read(TitleRuntime& runtime, u32 buffer_address, u32 buffer_length,
                                u64 byte_offset, u32* out_bytes_read, u32 apc_context,
                                bool notify_completion = true);
+  /** Posts a finished read to the completion ports of the file, for a Read called without notify_completion. */
+  void NotifyReadCompleted(TitleRuntime& runtime, u32 apc_context, X_STATUS status, u32 bytes_read);
 
   X_STATUS Read(u32 buffer_address, u32 buffer_length, u64 byte_offset, u32* out_bytes_read,
                 u32 apc_context, bool notify_completion = true) override {

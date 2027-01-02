@@ -58,4 +58,13 @@ void UnbindXAMForwards() {
   }
 }
 
+PPCFunc* ReplaceXAMBody(std::string_view name, PPCFunc* function) {
+  for (XAMForward* forward = g_head; forward; forward = forward->next_) {
+    if (forward->name_ == name) {
+      return forward->function_.exchange(function, std::memory_order_acq_rel);
+    }
+  }
+  return nullptr;
+}
+
 }  // namespace rex::kernel

@@ -1063,10 +1063,12 @@ bool RenderDk::DeferDepthClear(const uint32_t* r, uint32_t cuenta) {
   const uint32_t d = r[uint32_t(rex::xenos::Register::RB_DEPTHCONTROL)];
   const uint32_t estencil = r[uint32_t(rex::xenos::Register::RB_STENCILREFMASK)];
   const uint32_t superficie = r[uint32_t(rex::xenos::Register::RB_SURFACE_INFO)];
-  // Depth and stencil both written everywhere (a deko3d clear does the two), one-sided, 1x.
+  // Depth and stencil both written everywhere (a deko3d clear does the two), one-sided. On a 1x surface, or on a 4x one,
+  // whose target is twice as wide and as high (Dibujar): Direct3D clears through 4x ones, four times the pixels at a time.
+  const uint32_t msaa = (superficie >> 16) & 0x3, por_lado = msaa == 2 ? 2 : 1;
   static const bool aplazar = rex::x360::GetDekoSettings().borrado_z_aplazado.Get();
   if (!aplazar || consulta_abierta_ || (d & 0x7FF) != 0x777 || ((d >> 14) & 0x7) != 2 || ((estencil >> 16) & 0xFF) != 0xFF ||
-      ((superficie >> 16) & 0x3) != 0 || cuenta != 3) {
+      msaa == 1 || cuenta != 3) {
     return false;
   }
   // BorradoRapidoD3D has checked the fetch constant and its size: x, y, z and the colour, 7 floats a vertex.
@@ -1086,13 +1088,14 @@ bool RenderDk::DeferDepthClear(const uint32_t* r, uint32_t cuenta) {
     return false;
   }
   const uint32_t info = r[uint32_t(rex::xenos::Register::RB_DEPTH_INFO)];
-  const uint32_t pitch = superficie & 0x3FFF;
+  const uint32_t pitch = (superficie & 0x3FFF) * por_lado;
   ImagenDk* profundidad = DestinoProfundidad(info & 0xFFF, (info >> 16) & 0x1, pitch);
   if (!profundidad) {
     return false;
   }
-  const float x0 = std::min({v[0][0], v[1][0], v[2][0]}), x1 = std::max({v[0][0], v[1][0], v[2][0]});
-  const float y0 = std::min({v[0][1], v[1][1], v[2][1]}), y1 = std::max({v[0][1], v[1][1], v[2][1]});
+  const float lado = float(por_lado);
+  const float x0 = std::min({v[0][0], v[1][0], v[2][0]}), x1 = std::max({v[0][0], v[1][0], v[2][0]}) * lado;
+  const float y0 = std::min({v[0][1], v[1][1], v[2][1]}), y1 = std::max({v[0][1], v[1][1], v[2][1]}) * lado;
   const uint32_t alto = Escalar(uint32_t(std::max(0.0f, y1 + 0.5f)), profundidad->octavos);
   if (!(x0 <= 0.5f && y0 <= 0.5f && x1 + 80.0f >= float(pitch)) || !alto || alto < profundidad->alto_usado) {
     return false;
@@ -1104,9 +1107,13 @@ bool RenderDk::DeferDepthClear(const uint32_t* r, uint32_t cuenta) {
   profundidad->borrado_estencil = uint8_t(estencil & 0xFF);
   profundidad->borrado_pendiente = true;
   borrado_previo_.erase(profundidad->serie);
-  DepthStencilUse& de_z = depth_stencil_use_[(uint64_t(1) << 62) | (uint64_t(info & 0xFFF) << 24) | (uint64_t((info >> 16) & 0x1) << 16) | pitch];
-  ++de_z.vuelta;
-  de_z.foreign = -1;
+  // The same memory drawn as a 1x surface and as a 4x one (Dibujar's keys).
+  for (const uint64_t de_4x : {uint64_t(0), uint64_t(2) << 20}) {
+    DepthStencilUse& de_z = depth_stencil_use_[(uint64_t(1) << 62) | (uint64_t(info & 0xFFF) << 24) |
+                                               (uint64_t((info >> 16) & 0x1) << 16) | de_4x | pitch];
+    ++de_z.vuelta;
+    de_z.foreign = -1;
+  }
   g_.pase_valido = false;  // if it is the one bound, the next draw binds it again, which does the clear
   ++drawn_depth_clears_;
   return true;

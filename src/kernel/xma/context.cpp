@@ -31,6 +31,11 @@
 extern "C" {
 #include "libavcodec/avcodec.h"
 #include "libavutil/error.h"
+#if REX_PLATFORM_SWITCH
+// Added to wmaprodec.c by switch/overlay: XMA frames without packets, frames, allocations or copies.
+int ff_xmaframes_decode(AVCodecContext* avctx, const uint8_t* data, int size, const float* out[2]);
+void ff_xmaframes_restart(AVCodecContext* avctx);
+#endif
 }  // extern "C"
 
 namespace rex::kernel {
@@ -212,10 +217,15 @@ void XMAContext::ClearLocked(XMA_CONTEXT_DATA* data) {
 }
 
 void XMAContext::ResetDecoderState() {
+#if REX_PLATFORM_SWITCH
+  // Opening a decoder clears half a megabyte: the open one starts over if the next sound has the same format.
+  restart_decoder_ = true;
+#else
   if (av_context_) {
     av_context_->sample_rate = 0;
     av_context_->channels = 0;
   }
+#endif
   raw_frame_.fill(0);
   current_frame_remaining_subframes_ = 0;
   loop_frame_output_limit_ = 0;
@@ -534,8 +544,15 @@ int XMAContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
     if (avcodec_open2(av_context_, av_codec_, nullptr) < 0) {
       REXAPU_FAIL(-1, "XMAContext: Failed to reopen FFmpeg context");
     }
+    restart_decoder_ = false;
     return 1;
   }
+#if REX_PLATFORM_SWITCH
+  if (restart_decoder_) {
+    ff_xmaframes_restart(av_context_);
+    restart_decoder_ = false;
+  }
+#endif
   return 0;
 }
 
@@ -571,6 +588,26 @@ bool XMAContext::DecodePacket(AVCodecContext* av_context, const AVPacket* av_pac
   return true;
 }
 
+bool XMAContext::DecodeFrame(bool is_two_channel) {
+#if REX_PLATFORM_SWITCH
+  const float* samples[2] = {};
+  const int result = ff_xmaframes_decode(av_context_, av_packet_->data, av_packet_->size, samples);
+  if (result < 0) {
+    REXAPU_ERROR("XMAContext {}: Error decoding a frame ({})", GetID(), result);
+  }
+  if (result <= 0) {
+    return false;
+  }
+  ConvertFrame(reinterpret_cast<const u8**>(samples), is_two_channel, raw_frame_.data());
+#else
+  if (!DecodePacket(av_context_, av_packet_, av_frame_)) {
+    return false;
+  }
+  ConvertFrame(reinterpret_cast<const u8**>(&av_frame_->data), is_two_channel, raw_frame_.data());
+#endif
+  return true;
+}
+
 void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
   REX_PROFILE_SCOPE("apu");
 
@@ -590,8 +627,6 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
   }
 
   u8* current_input_buffer = GetCurrentInputBuffer(data);
-
-  input_buffer_.fill(0);
 
   const bool is_loop_end_frame = IsAtLoopEnd(*data);
 
@@ -706,23 +741,19 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
       memory::BitStream(input_buffer_.data(), size_t{kBitsPerPacket - kBitsPerPacketHeader} * 2);
   stream.SetOffset(relative_offset - kBitsPerPacketHeader);
 
-  xma_frame_.fill(0);
+  // Only what this frame uses and what the decoder reads past it: 4 KB were cleared for frames of some 300 bytes.
+  std::fill_n(xma_frame_.begin(),
+              std::min(xma_frame_.size(), size_t{packet_info.current_frame_size} / 8 + 3 + kFramePadding), u8{0});
 
   const u32 padding_start =
       static_cast<u8>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size));
-
-  raw_frame_.fill(0);
 
   if (PrepareDecoder(data->sample_rate, static_cast<bool>(data->is_stereo)) < 0) {
     data->error_status = 4;
     return;
   }
   PreparePacket(packet_info.current_frame_size, padding_start);
-  const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
-  if (decoded) {
-    ConvertFrame(reinterpret_cast<const u8**>(&av_frame_->data), static_cast<bool>(data->is_stereo),
-                 raw_frame_.data());
-
+  if (DecodeFrame(static_cast<bool>(data->is_stereo))) {
     current_frame_remaining_subframes_ = 4 << data->is_stereo;
     loop_frame_output_limit_ =
         is_loop_end_frame ? static_cast<u8>((data->loop_subframe_end + 1) << data->is_stereo) : 0;

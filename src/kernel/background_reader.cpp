@@ -93,6 +93,8 @@ void BackgroundReader::Serve(Request& request) {
   if (request.event) {
     request.event->Set();
   }
+  // Halo 3 binds its map files to a port: a thread that takes the notice finds the data and the status in place.
+  request.file->NotifyReadCompleted(runtime_, request.apc_context, result, bytes_read);
 }
 
 }  // namespace rex::kernel

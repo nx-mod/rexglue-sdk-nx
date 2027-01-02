@@ -1016,6 +1016,14 @@ class Diario {
       PrintAddr(f, donde[k].addr);
       std::fputc('\n', f);
     }
+    // The rest in one line: a frame is a little of hundreds of functions, and the title's linker groups them from here.
+    if (donde.size() > lugares) {
+      std::fputs("      more pc", f);
+      for (size_t k = lugares; k < donde.size(); ++k) {
+        if (InText(donde[k].addr)) std::fprintf(f, " %" PRIx64, donde[k].addr - g_base);
+      }
+      std::fputc('\n', f);
+    }
     std::sort(v.begin(), v.end(), [](const Sample* a, const Sample* b) {
       return std::memcmp(a->frames, b->frames, sizeof(a->frames)) < 0;
     });

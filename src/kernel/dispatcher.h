@@ -60,6 +60,8 @@ class Dispatcher final : public IOverlappedDispatcher, public IDPCQueue {
   ~Dispatcher() override;
 
   void Complete(u32 overlapped, const CompletionOptions& options) override;
+  void BeginPending(u32 overlapped) override;
+  void CompletePending(u32 overlapped, const CompletionOptions& options) override;
   void Publish(rex::MoveOnlyFunction<void()> publish) override;
   u32 Observe(rex::MoveOnlyFunction<u32()> observe) override;
   void CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<void()> work,

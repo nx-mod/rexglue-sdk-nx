@@ -119,21 +119,69 @@ constexpr bool EsVidrio(uint64_t microcodigo) {
 }
 constexpr uint32_t kMaxVerticesPorDibujo = uint32_t(1) << 20;
 
+// The triangles of a patch whose edges have these divisions (1 to 16): three points each, u << 8 | v in 240ths. The patch is
+// a regular grid at its largest division; the points on an edge move to that edge's own division, so two patches that
+// share an edge put the same points on it. A fine patch is 768 points and a frame of water has hundreds of patches, nearly
+// all with divisions seen before: each combination is made once.
+const std::vector<uint16_t>& PatchTriangles(const int32_t (&division)[3]) {
+  static std::array<std::vector<uint16_t>, 16 * 16 * 16> known;  // the thread that draws only
+  std::vector<uint16_t>& triangles = known[size_t((division[0] - 1) * 256 + (division[1] - 1) * 16 + division[2] - 1)];
+  if (!triangles.empty()) {
+    return triangles;
+  }
+  const int32_t n = std::max({division[0], division[1], division[2]});
+  const auto on_edge = [n](int32_t k, int32_t parts) {  // k of n along an edge, to the nearest of its parts, in 240ths
+    const int32_t part = (2 * k * parts + n) / (2 * n);
+    return (480 * part + parts) / (2 * parts);
+  };
+  std::array<uint16_t, 17 * 18 / 2> points;
+  uint32_t total = 0;
+  for (int32_t i = 0; i <= n; ++i) {
+    for (int32_t j = 0; j <= i; ++j) {  // u = i - j, v = j, w = n - i
+      int32_t u = (i - j) * 240 / n, v = j * 240 / n;
+      if (i == j) {  // u = 0
+        u = 0;
+        v = on_edge(j, division[1]);
+      } else if (j == 0) {  // v = 0
+        u = on_edge(i, division[2]);
+        v = 0;
+      } else if (i == n) {  // w = 0
+        v = on_edge(j, division[0]);
+        u = 240 - v;
+      }
+      points[total++] = uint16_t(u << 8 | v);
+    }
+  }
+  const auto point = [&points](int32_t i, int32_t j) { return points[uint32_t(i * (i + 1) / 2 + j)]; };
+  // In columns four wide: the GPU keeps about 32 points, and along whole rows of a fine patch it ran the vertex shader
+  // again for most of the previous row (16 divisions: 246 runs, 207 this way, for 153 points).
+  triangles.reserve(size_t(n) * size_t(n) * 3);
+  for (int32_t column = 0; column < n; column += 4) {
+    for (int32_t i = column; i < n; ++i) {
+      for (int32_t j = column; j <= std::min(i, column + 3); ++j) {
+        triangles.insert(triangles.end(), {point(i, j), point(i + 1, j), point(i + 1, j + 1)});
+        if (j < i) {
+          triangles.insert(triangles.end(), {point(i, j), point(i + 1, j + 1), point(i, j + 1)});
+        }
+      }
+    }
+  }
+  return triangles;
+}
+
 // Adaptive triangle patches as an indexed triangle list. Each patch has three factors, one an edge, in the place of its
-// indices (Xenia's adaptive_triangle.hs: factor 1 is the edge u = 0, 2 the edge v = 0, 0 the edge w = 0). The patch is a
-// regular grid at its largest factor; the points on an edge move to that edge's own division, so two patches that share
-// an edge put the same points on it. An index is patch << 16 | u << 8 | v, in 240ths (kSpecParche).
+// indices (Xenia's adaptive_triangle.hs: factor 1 is the edge u = 0, 2 the edge v = 0, 0 the edge w = 0). An index is
+// patch << 16 | u << 8 | v (kSpecParche).
 // The patches with a byte of `fuera` set are left out (empty: none).
 void IndicesDeParches(const uint8_t* datos, uint32_t parches, xenos::Endian orden, float minimo, float maximo,
                       std::span<const uint8_t> fuera, std::vector<uint32_t>& salida) {
-  salida.clear();
-  std::array<uint32_t, 17 * 18 / 2> puntos;
+  constexpr size_t kMost = 16 * 16 * 3;  // indices of one patch
+  size_t total = 0;
   for (uint32_t parche = 0; parche < parches; ++parche) {
     if (!fuera.empty() && fuera[parche]) {
       continue;
     }
     int32_t division[3];
-    int32_t n = 1;
     for (uint32_t i = 0; i < 3; ++i) {
       uint32_t palabra;
       std::memcpy(&palabra, datos + (parche * 3 + i) * 4, 4);
@@ -141,51 +189,19 @@ void IndicesDeParches(const uint8_t* datos, uint32_t parches, xenos::Endian orde
       // One more than the register's level, as Xenia; a NaN takes the minimum.
       const float nivel = (factor > minimo ? std::min(factor, maximo) : minimo) + 1.0f;
       division[i] = std::clamp(int32_t(nivel + 0.5f), 1, 16);
-      n = std::max(n, division[i]);
     }
-    const auto en_borde = [n](int32_t k, int32_t partes) {  // k of n along an edge, to the nearest of its parts, in 240ths
-      const int32_t parte = (2 * k * partes + n) / (2 * n);
-      return (480 * parte + partes) / (2 * partes);
-    };
-    uint32_t total = 0;
-    for (int32_t i = 0; i <= n; ++i) {
-      for (int32_t j = 0; j <= i; ++j) {  // u = i - j, v = j, w = n - i
-        int32_t u = (i - j) * 240 / n, v = j * 240 / n;
-        if (i == j) {  // u = 0
-          u = 0;
-          v = en_borde(j, division[1]);
-        } else if (j == 0) {  // v = 0
-          u = en_borde(i, division[2]);
-          v = 0;
-        } else if (i == n) {  // w = 0
-          v = en_borde(j, division[0]);
-          u = 240 - v;
-        }
-        puntos[total++] = (parche << 16) | (uint32_t(u) << 8) | uint32_t(v);
-      }
+    const std::vector<uint16_t>& triangles = PatchTriangles(division);
+    if (salida.size() < total + kMost) {  // it keeps its size from frame to frame: growing it writes zeros
+      salida.resize(std::max(total + kMost, salida.size() * 2));
     }
-    const auto punto = [&puntos](int32_t i, int32_t j) { return puntos[uint32_t(i * (i + 1) / 2 + j)]; };
-    // In columns four wide: the GPU keeps about 32 points, and along whole rows of a fine patch it ran the vertex shader
-    // again for most of the previous row (16 divisions: 246 runs, 207 this way, for 153 points).
-    size_t en = salida.size();
-    salida.resize(en + size_t(n) * size_t(n) * 3);
-    const auto triangle = [&](uint32_t a, uint32_t b, uint32_t c) {
-      salida[en] = a;
-      salida[en + 1] = b;
-      salida[en + 2] = c;
-      en += 3;
-    };
-    for (int32_t column = 0; column < n; column += 4) {
-      for (int32_t i = column; i < n; ++i) {
-        for (int32_t j = column; j <= std::min(i, column + 3); ++j) {
-          triangle(punto(i, j), punto(i + 1, j), punto(i + 1, j + 1));
-          if (j < i) {
-            triangle(punto(i, j), punto(i + 1, j + 1), punto(i, j + 1));
-          }
-        }
-      }
+    uint32_t* const to = salida.data() + total;
+    const uint32_t patch = parche << 16;
+    for (size_t k = 0; k < triangles.size(); ++k) {
+      to[k] = patch | triangles[k];
     }
+    total += triangles.size();
   }
+  salida.resize(total);
 }
 
 // The left, right, bottom and top of the view from c0 to c3, which take a world position to clip space: inside when the
@@ -1768,6 +1784,7 @@ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
       info.mascara = deko::MascaraTraductor(entrada.vertices);
       const deko::GlslDeko g = deko::GlslDeTraductor(entrada.glsl, entrada.vertices, 0);
       info.interpoladores = entrada.vertices ? 0 : g.interpoladores;
+      info.outputs_written = entrada.vertices ? g.interpoladores : 0;
       info.ubos = g.ubos;
       info.buffers = g.buffers;
       info.slots_vf = g.slots_vf;
@@ -1852,7 +1869,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
     }
   }
   const uint32_t espec = especializacion & info.mascara;
-  if (!(espec & deko::kSpecSinSignos)) {
+  if (!(espec & deko::kSpecSinSignos) && !(entrada.vertices && !entrada.glsl.empty())) {
     firmadas = 0;
   }
   if (!uint32_t(firmadas) || entrada.glsl.empty()) {
@@ -1876,7 +1893,9 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
   const uint32_t v_ps = entrada.vertices ? 0 : variante_ps;
   auto a_glsl = [&](std::span<const uint32_t> spv, uint32_t v) {
     deko::GlslDeko g =
-        de_texto ? deko::GlslDeTraductor(entrada.glsl, entrada.vertices, espec, firmadas, signos) : deko::SpirvAGlsl(spv, espec, v);
+        !de_texto          ? deko::SpirvAGlsl(spv, espec, v)
+        : entrada.vertices ? deko::GlslDeTraductor(entrada.glsl, true, espec, 0, nullptr, ~firmadas)
+                           : deko::GlslDeTraductor(entrada.glsl, false, espec, firmadas, signos);
     if (magenta && !entrada.vertices) {
       PintarMagenta(g.glsl);
     }
@@ -1938,7 +1957,11 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
       }
       datos_shaders_[puntero] = datos;
       if (entrada.vertices && (espec & deko::kSpecAtributos)) {
-        info.con_atributos = puntero;
+        info.con_atributos.push_back(puntero);
+      }
+      if (!entrada.vertices) {
+        info.inputs_read = (info.inputs_known ? info.inputs_read : 0) | deko::ReadInputs(dksh);
+        info.inputs_known = true;
       }
     }
     cargados_.emplace(clave, std::move(shader));
@@ -1954,6 +1977,53 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
     return cargar(dksh);
   }
   static const bool en_fondo = rex::x360::GetDekoSettings().compilar_en_fondo.Get();
+  if (de_texto && en_fondo) {
+    // The lighter versions (outputs cut to what the pixel shader reads, kSpecLean, kSpecPlainTargets): the same image as the
+    // ones without, which draw while these compile on the worker, after everything that is missing from the picture.
+    const auto ready = [&](uint32_t e, uint64_t f) {
+      const deko::CacheDksh::Clave otra{huella ^ (f * 0x9E3779B97F4A7C15ull), e, variante};
+      const auto it = cargados_.find({&entrada, e, variante, f});
+      return it != cargados_.end() ? it->second != nullptr : cache_.Buscar(otra) || cache_.EnPaquete(otra);
+    };
+    const auto improve = [&] {
+      constexpr uint32_t kCodeForImprovements = 10u * 1024 * 1024;  // of 16: the rest is for what is missing
+      if (nucleo_.CodeBytes() >= kCodeForImprovements ||
+          !en_fondo_.emplace(XXH3_64bits(&clave_cache, sizeof(clave_cache)), true).second) {
+        return;
+      }
+      deko::GlslDeko g = a_glsl(espirv, kTodasLasSalidas);
+      if (g.glsl.empty()) {
+        return;
+      }
+      if (!entrada.vertices && (variante_ps & kVarianteZTemprana)) {
+        DeclararZTemprana(g.glsl);
+      }
+      std::weak_ptr<Bandeja> bandeja = bandeja_;
+      compilador_.Encolar(entrada.vertices, std::move(g.glsl), [bandeja, clave_cache](deko::Compilador::Resultado r) {
+        if (const auto b = bandeja.lock()) {
+          std::lock_guard<std::mutex> cerrojo(b->candado);
+          if (r.ok) {
+            b->hechas.emplace_back(clave_cache, std::move(r.dksh));
+          } else {
+            ++b->fallidas;
+          }
+        }
+      }, true);
+    };
+    constexpr uint32_t kLighter = deko::kSpecLean | deko::kSpecPlainTargets;
+    if (entrada.vertices && firma) {
+      if (ready(espec, 0) || ready(espec & ~kLighter, 0)) {
+        improve();
+      }
+      return ShaderDe(entrada, especializacion, salidas);
+    }
+    for (const uint32_t sin : {deko::kSpecPlainTargets, deko::kSpecLean, kLighter}) {
+      if ((espec & sin) == sin && ready(espec & ~sin, firma)) {
+        improve();
+        return ShaderDe(entrada, especializacion & ~sin, salidas, variante_ps, firmadas, signos);
+      }
+    }
+  }
   if (entrada.vertices && variante != kTodasLasSalidas && en_fondo &&
       cache_.Buscar({info.huella, espec, kTodasLasSalidas})) {
     // The variant with every interpolator draws the same (the pixel shader ignores the rest) while the exact one
@@ -2065,7 +2135,8 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
   if (espec & (deko::kSpecSinSignos | deko::kSpecAtributos) && en_fondo) {
     // The version without the sign code, or with hardware attributes, draws as the general one while it compiles on the
     // worker: the same image.
-    constexpr uint32_t kMejoras = deko::kSpecSinSignos | deko::kSpecAtributos;
+    constexpr uint32_t kMejoras =
+        deko::kSpecSinSignos | deko::kSpecAtributos | deko::kSpecLean | deko::kSpecPlainTargets;
     const uint32_t general = espec & ~kMejoras;
     const deko::CacheDksh::Clave clave_general{huella, general, variante};
     if (cargados_.contains({&entrada, general, variante}) || cache_.Buscar(clave_general) ||
@@ -2618,6 +2689,35 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
       ++texturas_reusadas_;
     }
   }
+  const auto prepare_texture = [&](const uint32_t* fetch, uint16_t type) -> CacheFetch& {
+    CacheFetch& cache = cache_fetch_[ClaveFetch(fetch) & (cache_fetch_.size() - 1)];
+    if (!(fotograma_ <= cache.valido_hasta && std::memcmp(cache.fetch.data(), fetch, sizeof(cache.fetch)) == 0 &&
+          SinCambios(cache))) {
+      ++texturas_preparadas_;
+      bool puntual = false;
+      uint32_t ancho = 0, alto = 0;
+      uint64_t valido_hasta = fotograma_;
+      const uint32_t ranura = PrepararTextura(fetch, type, ancho, alto, puntual, valido_hasta);
+      cache.valido_hasta = valido_hasta;
+      uint32_t with_levels[6];
+      std::memcpy(with_levels, fetch, sizeof(with_levels));
+      if (mips_preparados_ != UINT32_MAX) {  // a texture kept whole has its first level too
+        with_levels[4] = (with_levels[4] & ~UINT32_C(0x3FC)) | mips_preparados_ << 2;
+      }
+      cache.sampler = SamplerDe(with_levels, puntual);
+      cache.ranura = ranura;
+      cache.flotante = flotante_preparada_;
+      cache.octavos = octavos_preparados_;
+      cache.ancho = ancho;
+      cache.alto = alto;
+      cache.fotograma = fotograma_;
+      cache.generacion = generacion_texturas_;
+      cache.inicio = rango_preparado_.first;
+      cache.fin = rango_preparado_.second;
+      std::memcpy(cache.fetch.data(), fetch, sizeof(cache.fetch));
+    }
+    return cache;
+  };
   uint64_t valido_minimo = UINT64_MAX;
   bool toca_coches = false;
   if (ps && !texturas_reusadas) {
@@ -2626,27 +2726,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
         continue;
       }
       const uint32_t* fetch = r + kRegFetch + uint32_t(sampler.registro) * 6;
-      CacheFetch& cache = cache_fetch_[ClaveFetch(fetch) & (cache_fetch_.size() - 1)];
-      if (!(fotograma_ <= cache.valido_hasta && std::memcmp(cache.fetch.data(), fetch, sizeof(cache.fetch)) == 0 &&
-            SinCambios(cache))) {
-        ++texturas_preparadas_;
-        bool puntual = false;
-        uint32_t ancho = 0, alto = 0;
-        uint64_t valido_hasta = fotograma_;
-        const uint32_t ranura = PrepararTextura(fetch, sampler.tipo, ancho, alto, puntual, valido_hasta);
-        cache.valido_hasta = valido_hasta;
-        cache.sampler = SamplerDe(fetch, puntual);
-        cache.ranura = ranura;
-        cache.flotante = flotante_preparada_;
-        cache.octavos = octavos_preparados_;
-        cache.ancho = ancho;
-        cache.alto = alto;
-        cache.fotograma = fotograma_;
-        cache.generacion = generacion_texturas_;
-        cache.inicio = rango_preparado_.first;
-        cache.fin = rango_preparado_.second;
-        std::memcpy(cache.fetch.data(), fetch, sizeof(cache.fetch));
-      }
+      CacheFetch& cache = prepare_texture(fetch, sampler.tipo);
       valido_minimo = std::min(valido_minimo, cache.valido_hasta);
       uint32_t indice_sampler = cache.sampler;
       if (interfaz && cache.octavos != 8 && (fetch[1] & 0x3F) != uint32_t(xenos::TextureFormat::k_24_8) &&
@@ -2715,6 +2795,26 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     std::memcpy(texturas_previas_.inversos.data(), compartidas + kPalabraInvTamano, sizeof(texturas_previas_.inversos));
     std::memcpy(texturas_previas_.signos.data(), compartidas + kPalabraSignos, sizeof(texturas_previas_.signos));
     texturas_previas_.tex0 = {tex0_ancho, tex0_alto, tex0_formato, tex0_sampler};
+  }
+  // The vertex shader's own textures, bound to its stage below. Few have any (Halo 3's water reads its waves and ripples
+  // there: read as zero, they put it half a wave too low, under the bed of a shallow stream).
+  std::array<DkResHandle, 32> vertex_textures{};
+  uint32_t n_vertex_textures = 0;
+  bool vertex_reads_resolved = false;
+  for (const SamplerShader& sampler : p.vs->samplers) {
+    if (sampler.registro >= 32) {
+      continue;
+    }
+    const uint32_t* fetch = r + kRegFetch + uint32_t(sampler.registro) * 6;
+    const CacheFetch& cache = prepare_texture(fetch, sampler.tipo);
+    vertex_textures[sampler.registro] = dkMakeTextureHandle(cache.ranura, cache.sampler);
+    n_vertex_textures = std::max<uint32_t>(n_vertex_textures, sampler.registro + 1u);
+    compartidas[kPalabraSignos + sampler.registro] = PalabraSignos(fetch) & (cache.flotante ? ~uint32_t(0x300) : ~0u);
+    if (sampler.registro < 16) {
+      const float inverse[2] = {cache.ancho ? 1.0f / float(cache.ancho) : 0.0f, cache.alto ? 1.0f / float(cache.alto) : 0.0f};
+      std::memcpy(compartidas + kPalabraInvTamano + sampler.registro * 2, inverse, sizeof(inverse));
+    }
+    vertex_reads_resolved |= TexturaResuelta(fetch[1] & 0x1FFFF000) != nullptr;
   }
   // nfsmw_dk_diag_combinaciones: each new combination once, to stderr (the buffered log loses its tail when the
   // game is closed). Image slots 0-2 are the empty textures; "R" marks a resolved (render target) texture.
@@ -2797,12 +2897,28 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
   InfoShader* const info_ps = ps ? &InfoDe(*ps) : nullptr;
   const DkShader* vs = nullptr;
   bool por_atributos = false;
+  // Lighter shaders, the same image (glsl.h): kSpecLean for both stages, and the vertex shader without the outputs its pixel
+  // shader does not read, known once that one is loaded. Not for rectangles, whose geometry shader passes them all.
+  const bool lighter = rex::x360::GetDekoSettings().lighter_shaders.Get();
+  const uint32_t lean = lighter ? deko::kSpecLean : 0u;
+  const auto unread_outputs = [&]() -> uint64_t {
+    if (!lighter || p.vs->glsl.empty() || rectangulos || exporta || (info_ps && !info_ps->inputs_known)) {
+      return 0;
+    }
+    const uint64_t all = deko::OutputPrefixes(deko::kAllOutputs, info_vs.outputs_written);
+    return all & ~deko::OutputPrefixes(info_ps ? info_ps->inputs_read : 0, info_vs.outputs_written);
+  };
+  const uint64_t unread = unread_outputs();
+  const uint32_t spec_attributes = (inv_tamano ? kSpecInvTamanoTex : 0u) | deko::kSpecAtributos | lean;
+  const auto reads_attributes = [&](const DkShader* s) {
+    return std::find(info_vs.con_atributos.begin(), info_vs.con_atributos.end(), s) != info_vs.con_atributos.end();
+  };
   if (atributos_activos && info_vs.por_atributos && !parche && !exporta) {
-    vs = ShaderDe(*p.vs, (inv_tamano ? kSpecInvTamanoTex : 0u) | deko::kSpecAtributos, kTodasLasSalidas);
+    vs = ShaderDe(*p.vs, spec_attributes, kTodasLasSalidas, 0, unread);
     if (!vs) {
       return Rechazar(60, "shader sin DKSH");
     }
-    por_atributos = vs == info_vs.con_atributos;
+    por_atributos = reads_attributes(vs);
   }
   std::array<DkBufExtents, 16> bufers_atributos{};
   uint32_t n_bufers_atributos = 0;
@@ -3274,14 +3390,35 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     EmitirCieloPendiente();  // before this draw binds anything
   }
   AntesDe3D();  // a transfer recorded since the pass began (a cubemap's faces) is finished first
+  if (const std::pair now{fotograma_, barreras_fragmentos_}; vertex_reads_resolved && vertex_barrier_ != now) {
+    // The Fragments barriers after a copy order fragments only: a vertex shader that reads what was drawn waits for it.
+    dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_Primitives, DkInvalidateFlags_Image);
+    vertex_barrier_ = now;
+  }
   cortar_sub(3);
 
   // --- Shaders
+  especializacion |= lean;
+  const uint32_t especializacion_vs = (especializacion & ~deko::kSpecParche) | (parche ? deko::kSpecParche : 0u);
+  const bool vs_first = vs != nullptr;  // chosen above, with its vertices' buffers
   if (!vs) {
-    const uint32_t especializacion_vs = (especializacion & ~deko::kSpecParche) | (parche ? deko::kSpecParche : 0u);
-    vs = ShaderDe(*p.vs, especializacion_vs, ps ? info_ps->interpoladores : 0u);
+    vs = ShaderDe(*p.vs, especializacion_vs, ps ? info_ps->interpoladores : 0u, 0, unread);
+  }
+  if (ps && lighter && pase_escala_ == 1.0f) {
+    bool plain = true;
+    for (uint32_t i = 0; i < 4; ++i) {
+      plain &= !((mascaras >> (i * 4)) & 0xF) || !((r[kInfoColorSesgo[i]] >> 20) & 0x3F);
+    }
+    especializacion |= plain ? deko::kSpecPlainTargets : 0u;
   }
   const DkShader* fs = ps ? ShaderDe(*ps, especializacion, 0, variante_ps, firmadas_ps, compartidas + kPalabraSignos) : (fs_vacio_valido_ ? &fs_vacio_ : nullptr);
+  if (const uint64_t now = vs && fs ? unread_outputs() : unread; unread & ~now) {
+    // The pixel shader's version just loaded reads something the ones before it did not: the vertex shader that gives it.
+    vs = ShaderDe(*p.vs, vs_first ? spec_attributes : especializacion_vs, vs_first || !ps ? kTodasLasSalidas : info_ps->interpoladores, 0, now);
+    if (vs_first && reads_attributes(vs) != por_atributos) {
+      return Rechazar(60, "shader sin DKSH");  // its buffers are bound the other way: the next draw has it right
+    }
+  }
   if (!vs || !fs) {
     return Rechazar(60, "shader sin DKSH");
   }
@@ -3480,6 +3617,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
     dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, texturas.data(), n_texturas);
     std::copy(texturas.begin(), texturas.begin() + n_texturas, g_.texturas.begin());
     g_.n_texturas = std::max(g_.n_texturas, n_texturas);
+  }
+  if (n_vertex_textures) {
+    dkCmdBufBindTextures(cmd, DkStage_Vertex, 0, vertex_textures.data(), n_vertex_textures);
   }
   g_.valido = true;
 
