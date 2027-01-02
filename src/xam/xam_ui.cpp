@@ -420,6 +420,14 @@ u32 XamShowFriendsUI_entry([[maybe_unused]] u32 user_index) {
   return kernel::X_ERROR_FUNCTION_FAILED;
 }
 
+u32 XamShowFriendRequestUI_entry([[maybe_unused]] u32 user_index, [[maybe_unused]] u64 xuid) {
+  return kernel::X_ERROR_FUNCTION_FAILED;
+}
+
+u32 XamShowGamerCardUIForXUID_entry([[maybe_unused]] u32 user_index, [[maybe_unused]] u64 xuid) {
+  return kernel::X_ERROR_FUNCTION_FAILED;
+}
+
 u32 XamShowCommunitySessionsUI_entry([[maybe_unused]] u32 r3, [[maybe_unused]] u32 r4) {
   return kernel::X_ERROR_FUNCTION_FAILED;
 }
@@ -432,7 +440,9 @@ REX_XAM_BODY(__imp__XamShowMessageBoxUI, rex::xam::XamShowMessageBoxUI_entry)
 REX_XAM_BODY(__imp__XamShowKeyboardUI, rex::xam::XamShowKeyboardUI_entry)
 REX_XAM_BODY(__imp__XamShowDeviceSelectorUI, rex::xam::XamShowDeviceSelectorUI_entry)
 REX_XAM_BODY(__imp__XamShowDirtyDiscErrorUI, rex::xam::XamShowDirtyDiscErrorUI_entry)
+REX_XAM_BODY(__imp__XamShowFriendRequestUI, rex::xam::XamShowFriendRequestUI_entry)
 REX_XAM_BODY(__imp__XamShowFriendsUI, rex::xam::XamShowFriendsUI_entry)
+REX_XAM_BODY(__imp__XamShowGamerCardUIForXUID, rex::xam::XamShowGamerCardUIForXUID_entry)
 REX_XAM_BODY(__imp__XamShowPartyUI, rex::xam::XamShowPartyUI_entry)
 REX_XAM_BODY(__imp__XamShowCommunitySessionsUI, rex::xam::XamShowCommunitySessionsUI_entry)
 REX_XAM_BODY(__imp__XamShowMessageBoxUIEx, rex::xam::XamShowMessageBoxUIEx_entry)
