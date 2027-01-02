@@ -57,12 +57,13 @@ struct Shortcut {
 };
 
 constexpr ::u64 kShortcutHold = HidNpadButton_L | HidNpadButton_R;
-constexpr std::array<Shortcut, 5> kShortcuts = {{
+constexpr std::array<Shortcut, 6> kShortcuts = {{
     {HidNpadButton_Up, VirtualKey::kF3},
     {HidNpadButton_Right, VirtualKey::kF4},
     {HidNpadButton_Down, VirtualKey::kOem3},
     {HidNpadButton_Left, VirtualKey::kF7},
     {HidNpadButton_Plus, VirtualKey::kF10},
+    {HidNpadButton_Minus, VirtualKey::kF8},  // for a window of the title's own
 }};
 
 /** The controller as the keys that move through the menus. */
